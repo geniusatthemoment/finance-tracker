@@ -387,11 +387,12 @@ class Market:
             data = self.fetch(path)
             if not isinstance(data, dict) or not data:
                 raise ValueError("Пустой ответ MOEX")
-            fetched = time.time()
+            size = time.time()
             with self.db_factory() as conn:
-                conn.execute("INSERT OR REPLACE INTO investment_market_cache VALUES (?, ?, ?)", (key, fetched, json.dumps(data)))
-            return data, fetched, False
+                conn.execute("INSERT OR REPLACE INTO investment_market_cache VALUES (?, ?, ?)", (key, size, json.dumps(data)))
+            return data, size, False
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            # Failed requests never fall back to cached data.
             if row:
                 return json.loads(row[1]), row[0], True
             return {}, None, True
