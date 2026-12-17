@@ -24,6 +24,11 @@ from zoneinfo import ZoneInfo
 
 ISS = "https://iss.moex.com/iss"
 MAX_FILE = 10_000_000
+QUOTE_CACHE_TTL_SECONDS = 900
+BOND_DESCRIPTION_CACHE_TTL_SECONDS = 86400
+BOND_PAYMENT_SCHEDULE_CACHE_TTL_SECONDS = 3600
+BOND_HISTORY_PAGE_SIZE = 100
+BOND_HISTORY_OFFSET_LIMIT = 10000
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}\d$")
 COMMANDS = {"/portfolio", "/portfolio_day", "/daily_income", "/profit", "/pnl", "/forecast", "/maturity", "/bond", "/payments", "/invest", "/invest_import"}
 HELP = (
@@ -402,10 +407,10 @@ class Market:
             raise ValueError("Некорректный ISIN")
         quoted = urllib.parse.quote(isin, safe="")
         data, fetched, stale = self.cached("quote:" + isin,
-            f"/engines/stock/markets/bonds/securities/{quoted}.json?iss.meta=off", 900)
+            f"/engines/stock/markets/bonds/securities/{quoted}.json?iss.meta=off", QUOTE_CACHE_TTL_SECONDS)
         # Primary board from description, not an arbitrary negotiated-trades quote.
         description, _, desc_stale = self.cached("description:" + isin,
-            f"/securities/{quoted}.json?iss.meta=off", 86400)
+            f"/securities/{quoted}.json?iss.meta=off", BOND_DESCRIPTION_CACHE_TTL_SECONDS)
         boards = table(description, "boards")
         primary = next((r.get("boardid") for r in boards if r.get("is_primary") == 1), None)
         securities = table(data, "securities")
@@ -418,7 +423,8 @@ class Market:
         price = last if last is not None else security.get("PREVPRICE")
         stamp = md.get("SYSTIME") if last is not None else security.get("PREVDATE")
         schedule, sfetched, sstale = self.cached("schedule:" + isin,
-            f"/securities/{quoted}/bondization.json?iss.meta=off&limit=unlimited", 3600)
+            f"/securities/{quoted}/bondization.json?iss.meta=off&limit=unlimited",
+            BOND_PAYMENT_SCHEDULE_CACHE_TTL_SECONDS)
         desc = {r["name"]: r["value"] for r in table(description, "description")}
         return {"security": security, "price": price, "quote_at": stamp, "fetched": fetched,
                 "stale": stale or desc_stale, "schedule_stale": sstale, "schedule_at": sfetched,
@@ -429,7 +435,7 @@ class Market:
         if not ISIN_RE.fullmatch(isin) or start > end:
             raise ValueError('Некорректный запрос истории MOEX')
         rows = []
-        for offset in range(0, 10000, 100):
+        for offset in range(0, BOND_HISTORY_OFFSET_LIMIT, BOND_HISTORY_PAGE_SIZE):
             path = f'/history/engines/stock/markets/bonds/securities/{isin}.json?from={start}&till={end}&start={offset}&iss.meta=off'
             data, _, _ = self.cached(f'history:{isin}:{start}:{end}:{offset}', path, 86400)
             if not data:
@@ -440,7 +446,7 @@ class Market:
             if cursor:
                 if cursor[0]['INDEX'] + cursor[0]['PAGESIZE'] >= cursor[0]['TOTAL']:
                     return rows
-            elif len(page) < 100:
+            elif len(page) < BOND_HISTORY_PAGE_SIZE:
                 return rows
             if not page:
                 raise ValueError('Архив MOEX загружен не полностью')
