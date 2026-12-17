@@ -50,6 +50,8 @@ DB_PATH = os.environ.get("DATABASE_PATH", "expenses.db")
 DEFAULT_TIMEZONE = os.environ.get("BOT_TIMEZONE", "Asia/Tomsk")
 MORNING_HOUR = int(os.environ.get("MORNING_HOUR", "10"))
 MONTHLY_REPORT_START = date(2026, 10, 1)
+RECENT_EXPENSES_LIMIT = 10
+EXPENSE_SEARCH_LIMIT = 20
 API_URL = "https://api.telegram.org/bot{}/{}"
 
 EXPENSE_RE = re.compile(
@@ -1071,7 +1073,7 @@ def daily_totals(chat_id, start, end):
         ).fetchall()
 
 
-def recent_expenses(chat_id, limit=10):
+def recent_expenses(chat_id):
     """Return recent purchases, collapsing a monthly allocation into one item."""
     with db() as connection:
         return connection.execute(
@@ -1094,7 +1096,7 @@ def recent_expenses(chat_id, limit=10):
             ORDER BY MAX(created_at) DESC, MAX(id) DESC
             LIMIT ?
             """,
-            (chat_id, limit),
+            (chat_id, RECENT_EXPENSES_LIMIT),
         ).fetchall()
 
 
@@ -1659,7 +1661,7 @@ def favorites_message(chat_id):
     return "Нажми, чтобы записать трату на сегодня:", {"inline_keyboard": buttons}
 
 
-def search_expenses(chat_id, query, limit=20):
+def search_expenses(chat_id, query):
     with db() as connection:
         rows = connection.execute(
             """
@@ -1682,7 +1684,7 @@ def search_expenses(chat_id, query, limit=20):
         or needle in row["place"].casefold()
         or needle in resolve_place(chat_id, row["place"], aliases).casefold()
         or (query.strip() and canonical_needle == resolve_place(chat_id, row["place"], aliases).casefold())
-    ][:limit]
+    ][:EXPENSE_SEARCH_LIMIT]
 
 
 def search_message(chat_id, query):
