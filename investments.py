@@ -392,7 +392,7 @@ class Market:
                 conn.execute("INSERT OR REPLACE INTO investment_market_cache VALUES (?, ?, ?)", (key, fetched_at, json.dumps(data)))
             return data, fetched_at, False
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-            # Ignore the cache.
+            # If the request fails, return cached data when available.
             if row:
                 return json.loads(row[1]), row[0], True
             return {}, None, True

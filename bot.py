@@ -641,7 +641,7 @@ def place_aliases_text(chat_id):
 def business_day(local_now, cutoff_hour=4):
     """The expense day changes at 04:00 in the user's local timezone."""
     local_date = local_now.date()
-    # Add one day.
+    # Before the cutoff, use the previous date.
     return local_date - timedelta(days=1) if local_now.hour < cutoff_hour else local_date
 
 
@@ -1427,7 +1427,7 @@ def weekly_digest_text(chat_id, monday):
 
 
 def anomaly_text(chat_id, category, today):
-    # Compare with last month.
+    # Compare this week with the weekly average over the previous four full weeks.
     week_start = today - timedelta(days=today.weekday())
     prior_end = week_start - timedelta(days=1)
     prior_start = prior_end - timedelta(days=27)

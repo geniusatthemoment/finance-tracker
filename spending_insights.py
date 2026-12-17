@@ -79,7 +79,6 @@ def label(value):
 def aggregate(rows, start, end):
     categories, places, daily = defaultdict(int), defaultdict(int), defaultdict(int)
     count = total = gross_expense_cents = refunds = 0
-    # Exclude the end date.
     for spent_on, category, place, amount in rows:
         if not start.isoformat() <= spent_on <= end.isoformat():
             continue
