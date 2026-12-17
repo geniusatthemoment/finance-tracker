@@ -640,9 +640,9 @@ def place_aliases_text(chat_id):
 
 def business_day(local_now, cutoff_hour=4):
     """The expense day changes at 04:00 in the user's local timezone."""
-    d = local_now.date()
+    local_date = local_now.date()
     # Add one day.
-    return d - timedelta(days=1) if local_now.hour < cutoff_hour else d
+    return local_date - timedelta(days=1) if local_now.hour < cutoff_hour else local_date
 
 
 def user_today(user):
@@ -1442,9 +1442,9 @@ def anomaly_text(chat_id, category, today):
                WHERE chat_id = ? AND category = ? AND spent_on BETWEEN ? AND ?""",
             (chat_id, category, week_start.isoformat(), today.isoformat()),
         ).fetchone()["total"]
-    a = previous // 4
-    if a >= 100000 and current > a * 2:
-        return f"⚠️ На «{category}» за эту неделю ушло {money(current)} — больше чем вдвое выше обычного ({money(a)} в неделю)."
+    average_weekly_expense_cents = previous // 4
+    if average_weekly_expense_cents >= 100000 and current > average_weekly_expense_cents * 2:
+        return f"⚠️ На «{category}» за эту неделю ушло {money(current)} — больше чем вдвое выше обычного ({money(average_weekly_expense_cents)} в неделю)."
     return None
 
 

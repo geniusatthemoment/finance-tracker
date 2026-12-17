@@ -387,10 +387,10 @@ class Market:
             data = self.fetch(path)
             if not isinstance(data, dict) or not data:
                 raise ValueError("Пустой ответ MOEX")
-            timestamp = time.time()
+            fetched_at = time.time()
             with self.db_factory() as conn:
-                conn.execute("INSERT OR REPLACE INTO investment_market_cache VALUES (?, ?, ?)", (key, timestamp, json.dumps(data)))
-            return data, timestamp, False
+                conn.execute("INSERT OR REPLACE INTO investment_market_cache VALUES (?, ?, ?)", (key, fetched_at, json.dumps(data)))
+            return data, fetched_at, False
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             # Ignore the cache.
             if row:
