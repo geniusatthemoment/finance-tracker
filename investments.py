@@ -340,6 +340,14 @@ def bootstrap(connection, encoded, allowed_users):
     return imported
 
 
+def _merge_settled_trades(bond, trades, isin, cutoff):
+    bond["trades"].update({
+        trade["id"]: trade
+        for trade in trades
+        if trade["isin"] == isin and trade["settled"] <= cutoff
+    })
+
+
 def portfolio(connection, chat_id):
     reports = [json.loads(r[0]) for r in connection.execute(
         "SELECT data FROM investment_reports WHERE chat_id=? ORDER BY start_day, end_day", (chat_id,))]
@@ -348,6 +356,7 @@ def portfolio(connection, chat_id):
     latest = max(reports, key=lambda r: (r["end"], -date.fromisoformat(r["start"]).toordinal()))
     result = {"asof": date.fromisoformat(latest["end"]), "start": reports[0]["start"], "bonds": {}, "cash": {}, "warnings": []}
     result["pending_trades"] = latest.get("pending_trades", [])
+    bonds = result["bonds"]
     frontier = reports[0]["end"]
     for report in reports:
         if date.fromisoformat(report["start"]) > date.fromisoformat(frontier) + timedelta(days=1):
@@ -356,12 +365,13 @@ def portfolio(connection, chat_id):
         result["warnings"].extend(report["warnings"])
         result["cash"].update({c["id"]: c for c in report["cash"] if c["date"] <= latest["end"]})
         for isin, record in report["bonds"].items():
-            if isin not in result["bonds"]:
-                result["bonds"][isin] = dict(record, trades={})
-            result["bonds"][isin]["trades"].update({t["id"]: t for t in report["trades"] if t["isin"] == isin and t["settled"] <= latest["end"]})
-    for isin, bond in result["bonds"].items():
-        bond["quantity"] = latest["bonds"].get(isin, {}).get("quantity", "0")
-        bond["reported_value"] = latest["bonds"].get(isin, {}).get("reported_value", "0")
+            if isin not in bonds:
+                bonds[isin] = dict(record, trades={})
+            _merge_settled_trades(bonds[isin], report["trades"], isin, latest["end"])
+    for isin, bond in bonds.items():
+        latest_bond = latest["bonds"].get(isin, {})
+        bond["quantity"] = latest_bond.get("quantity", "0")
+        bond["reported_value"] = latest_bond.get("reported_value", "0")
         expected = dec(bond["opening"]) + sum((dec(t["quantity"]) for t in bond["trades"].values()), Decimal(0))
         bond['expected_quantity'] = expected
         bond['history_complete'] = dec(bond['opening']) == 0 and expected >= 0 and not result['warnings']
@@ -474,6 +484,10 @@ def cash_by_bond(state, markets):
     return payments, unmatched
 
 
+def _bond_maturity_value(market):
+    return market["security"].get("MATDATE") or market["description"].get("MATDATE")
+
+
 def results(bond, market, payments):
     """FIFO cost allocation. Missing opening costs disable only profit, not receipts."""
     lots = []
@@ -505,7 +519,7 @@ def results(bond, market, payments):
     # Fully redeemed positions disappear from Alfa's ending positions. Verify the
     # missing units against the exchange's final redemption, not a guessed sale.
     if not complete and bond.get('history_complete') and dec(bond['quantity']) == 0:
-        maturity = market['security'].get('MATDATE') or market['description'].get('MATDATE')
+        maturity = _bond_maturity_value(market)
         if maturity and maturity != '0000-00-00' and day(maturity) <= bond['asof']:
             final = [r for r in market['amortizations'] if r.get('amortdate') and day(r['amortdate']) == day(maturity)]
             paid = sum((dec(p['amount']) for p in payments if p['kind'] == 'principal' and day(p['date']) >= day(maturity)), Decimal(0))
@@ -561,7 +575,7 @@ def accrual(coupons, at):
 
 def calendar_accrual(market, at):
     """Per-bond RUB accrual on a calendar date, independent of T+ settlement."""
-    maturity = market['security'].get('MATDATE') or market['description'].get('MATDATE')
+    maturity = _bond_maturity_value(market)
     if maturity and maturity != '0000-00-00' and at >= day(maturity):
         return Decimal(0)
     if market.get('schedule_stale'):
@@ -590,7 +604,7 @@ def forecast(bond, market, asof, target):
                     entries.append({"day": when, "kind": kind, "amount": value * qty})
     coupons = sum((e["amount"] for e in entries if e["kind"] == "coupon"), Decimal(0))
     principal = sum((e["amount"] for e in entries if e["kind"] == "principal"), Decimal(0))
-    maturity_value = market["security"].get("MATDATE") or market["description"].get("MATDATE")
+    maturity_value = _bond_maturity_value(market)
     maturity = day(maturity_value) if maturity_value and maturity_value != "0000-00-00" else None
     if unknown_payments:
         first = min(p[0] for p in unknown_payments)
@@ -658,7 +672,7 @@ def reconstruct_month(state, markets, histories, month_start, today):
             if bond['expected_quantity'] != dec(bond['quantity']) and not results(bond, m, payments[isin])['complete']:
                 errors.append(isin + ': остаток не сверяется с отчётом')
                 continue
-            maturity = m['security'].get('MATDATE') or m['description'].get('MATDATE')
+            maturity = _bond_maturity_value(m)
             if maturity and maturity != '0000-00-00' and day(maturity) <= on and qty:
                 if dec(bond['quantity']) == 0 and results(bond, m, payments[isin])['complete']:
                     qty = Decimal(0)
@@ -769,7 +783,7 @@ def daily_portfolio_text(state, api, observed_at):
     def value_position(isin):
         m = markets[isin]
         qty = held[isin]
-        maturity = m["security"].get("MATDATE") or m["description"].get("MATDATE")
+        maturity = _bond_maturity_value(m)
         if maturity and maturity != "0000-00-00" and day(maturity) <= on:
             return None
         points, impact, quote_days = daily_price_change(m, api, isin, on, qty)
@@ -830,7 +844,7 @@ def coupon_income_per_day(state, markets, observed_at):
         buys = [t for t in bond['trades'].values() if dec(t['quantity']) > 0]
         entry['first_purchase'] = min((t['settled'] for t in buys), default=None)
         entry['paid_nkd'] = str(sum((dec(t['nkd']) for t in buys), Decimal(0)))
-        maturity = m['security'].get('MATDATE') or m['description'].get('MATDATE')
+        maturity = _bond_maturity_value(m)
         if maturity and maturity != '0000-00-00' and on >= day(maturity):
             entry.update(per_bond='0', per_day='0', reason='Срок обращения завершён')
         elif m.get('schedule_stale'):
@@ -944,7 +958,7 @@ def simple_report(state, markets, cash, unmatched, command, target, today):
             if dec(bond["quantity"]) == 0:
                 continue
             m = markets[isin]
-            maturity = m["security"].get("MATDATE") or m["description"].get("MATDATE")
+            maturity = _bond_maturity_value(m)
             end = day(maturity) if command == "/maturity" and maturity and maturity != "0000-00-00" else target
             f = forecast(bond, m, state["asof"], end)
             forecasts.append(f)
@@ -1044,7 +1058,7 @@ def report_text(connection, chat_id, command, argument, today, market, detailed=
             for t in sorted(bond["trades"].values(), key=lambda t: t["date"])[-12:]:
                 lines.append(f"• {day(t['date']):%d.%m.%Y}: {'покупка' if dec(t['quantity']) > 0 else 'продажа'} {abs(dec(t['quantity'])):g} шт., {rub(t['amount'])} (НКД {rub(t['nkd'])}), комиссия {rub(t['fee'])}")
         if command in ("/forecast", "/maturity", "/payments", "/bond") and quantity:
-            maturity_value = m["security"].get("MATDATE") or m["description"].get("MATDATE")
+            maturity_value = _bond_maturity_value(m)
             bond_target = day(maturity_value) if command == "/maturity" and maturity_value and maturity_value != "0000-00-00" else target
             f = forecast(bond, m, state["asof"], bond_target)
             forecasts.append(f)
