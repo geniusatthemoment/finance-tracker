@@ -920,6 +920,12 @@ def category_totals(chat_id, start, end, limit=5):
         ).fetchall()
 
 
+_PURCHASE_COUNT_SQL = """COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN
+    CASE WHEN batch_id IS NULL THEN 'expense:' || id
+         ELSE 'batch:' || batch_id END
+END)"""
+
+
 def category_report_text(chat_id, category, month_start):
     category = normalize_category(category)
     month_end = month_start.replace(
@@ -927,12 +933,9 @@ def category_report_text(chat_id, category, month_start):
     )
     with db() as connection:
         raw_places = connection.execute(
-            """
+            f"""
             SELECT place, SUM(amount_cents) AS total,
-                   COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN
-                       CASE WHEN batch_id IS NULL THEN 'expense:' || id
-                            ELSE 'batch:' || batch_id END
-                   END) AS purchases
+                   {_PURCHASE_COUNT_SQL} AS purchases
             FROM expenses
             WHERE chat_id = ? AND category = ? AND spent_on BETWEEN ? AND ?
             GROUP BY place ORDER BY total DESC, place
@@ -1006,10 +1009,7 @@ def place_report_text(chat_id, place, month_start):
             params = (chat_id, *variants, start.isoformat(), end.isoformat()) if start else (chat_id, *variants)
             return connection.execute(
                 f"""SELECT category, SUM(amount_cents) AS total,
-                           COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN
-                               CASE WHEN batch_id IS NULL THEN 'expense:' || id
-                                    ELSE 'batch:' || batch_id END
-                           END) AS purchases
+                           {_PURCHASE_COUNT_SQL} AS purchases
                     FROM expenses WHERE chat_id = ? AND place IN ({placeholders}) {period_filter}
                     GROUP BY category ORDER BY total DESC, category""",
                 params,
@@ -1432,16 +1432,15 @@ def anomaly_text(chat_id, category, today):
     prior_end = week_start - timedelta(days=1)
     prior_start = prior_end - timedelta(days=27)
     with db() as connection:
-        previous = connection.execute(
-            """SELECT COALESCE(SUM(amount_cents), 0) AS total FROM expenses
-               WHERE chat_id = ? AND category = ? AND spent_on BETWEEN ? AND ?""",
-            (chat_id, category, prior_start.isoformat(), prior_end.isoformat()),
-        ).fetchone()["total"]
-        current = connection.execute(
-            """SELECT COALESCE(SUM(amount_cents), 0) AS total FROM expenses
-               WHERE chat_id = ? AND category = ? AND spent_on BETWEEN ? AND ?""",
-            (chat_id, category, week_start.isoformat(), today.isoformat()),
-        ).fetchone()["total"]
+        def total_for_period(start, end):
+            return connection.execute(
+                """SELECT COALESCE(SUM(amount_cents), 0) AS total FROM expenses
+                   WHERE chat_id = ? AND category = ? AND spent_on BETWEEN ? AND ?""",
+                (chat_id, category, start.isoformat(), end.isoformat()),
+            ).fetchone()["total"]
+
+        previous = total_for_period(prior_start, prior_end)
+        current = total_for_period(week_start, today)
     average_weekly_expense_cents = previous // 4
     if average_weekly_expense_cents >= 100000 and current > average_weekly_expense_cents * 2:
         return f"⚠️ На «{category}» за эту неделю ушло {money(current)} — больше чем вдвое выше обычного ({money(average_weekly_expense_cents)} в неделю)."
