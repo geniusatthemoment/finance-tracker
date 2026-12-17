@@ -78,20 +78,20 @@ def label(value):
 
 def aggregate(rows, start, end):
     categories, places, daily = defaultdict(int), defaultdict(int), defaultdict(int)
-    count = total = income = refunds = 0
-    # The end date is exclusive.
+    count = total = spending = refunds = 0
+    # Exclude the end date.
     for spent_on, category, place, amount in rows:
         if not start.isoformat() <= spent_on <= end.isoformat():
             continue
         count += 1
         total += amount
-        income += max(amount, 0)
+        spending += max(amount, 0)
         refunds += max(-amount, 0)
         categories[category] += amount
         if place:
             places[place] += amount
         daily[spent_on] += amount
-    return {"count": count, "total": total, "positive": income, "refunds": refunds,
+    return {"count": count, "total": total, "positive": spending, "refunds": refunds,
             "days": (end-start).days + 1, "categories": dict(categories),
             "places": dict(places), "daily": dict(daily)}
 
