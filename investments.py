@@ -522,6 +522,36 @@ def _bond_maturity_value(market):
     return market["security"].get("MATDATE") or market["description"].get("MATDATE")
 
 
+def _reconcile_redemption(complete, bond, market, payments):
+    """Check final redemption when an otherwise incomplete position is eligible."""
+    if complete:
+        return complete
+    if not bond.get('history_complete') or dec(bond['quantity']) != 0:
+        return complete
+    maturity = _bond_maturity_value(market)
+    if not maturity or maturity == '0000-00-00' or day(maturity) > bond['asof']:
+        return complete
+    maturity_day = day(maturity)
+    final = [r for r in market['amortizations'] if r.get('amortdate') and day(r['amortdate']) == maturity_day]
+    paid = sum((dec(p['amount']) for p in payments if p['kind'] == 'principal' and day(p['date']) >= maturity_day), Decimal(0))
+    face = sum((payment_value(r) or Decimal(0) for r in final), Decimal(0))
+    return bool(face > 0 and paid == bond['expected_quantity'] * face)
+
+
+def _position_market_value(quantity, market):
+    if quantity == 0:
+        return Decimal(0)
+    security = market['security']
+    price = market['price']
+    face_value = security.get('FACEVALUE')
+    accrued = security.get('ACCRUEDINT')
+    if price is None or face_value is None or accrued is None:
+        return None
+    if security.get('FACEUNIT') not in ('RUB', 'SUR'):
+        return None
+    return quantity * (dec(price) / 100 * dec(face_value) + dec(accrued))
+
+
 def results(bond, market, payments):
     """FIFO cost allocation. Missing opening costs disable only profit, not receipts."""
     lots = []
@@ -552,23 +582,13 @@ def results(bond, market, payments):
     principal = sum((dec(c["amount"]) for c in payments if c["kind"] == "principal"), Decimal(0))
     # Fully redeemed positions disappear from Alfa's ending positions. Verify the
     # missing units against the exchange's final redemption, not a guessed sale.
-    if not complete and bond.get('history_complete') and dec(bond['quantity']) == 0:
-        maturity = _bond_maturity_value(market)
-        if maturity and maturity != '0000-00-00' and day(maturity) <= bond['asof']:
-            final = [r for r in market['amortizations'] if r.get('amortdate') and day(r['amortdate']) == day(maturity)]
-            paid = sum((dec(p['amount']) for p in payments if p['kind'] == 'principal' and day(p['date']) >= day(maturity)), Decimal(0))
-            face = sum((payment_value(r) or Decimal(0) for r in final), Decimal(0))
-            complete = bool(face > 0 and paid == bond['expected_quantity'] * face)
+    complete = _reconcile_redemption(complete, bond, market, payments)
     # Corporate-action cost allocation is not guessed. Full profit via cash+valuation
     # remains unavailable until the quantity/history reconciliation succeeds.
     allocation_complete = complete and not principal
     qty = dec(bond["quantity"])
     sec = market["security"]
-    value = None
-    if qty == 0:
-        value = Decimal(0)
-    elif market["price"] is not None and sec.get("FACEVALUE") is not None and sec.get("ACCRUEDINT") is not None and sec.get("FACEUNIT") in ("RUB", "SUR"):
-        value = qty * (dec(market["price"]) / 100 * dec(sec["FACEVALUE"]) + dec(sec["ACCRUEDINT"]))
+    value = _position_market_value(qty, market)
     cost = sum((q * unit for q, unit in lots), Decimal(0)) if allocation_complete else None
     total = net_trades + coupons + principal + value if complete and value is not None else None
     clean_trades = sum(((Decimal(-1) if dec(t['quantity']) > 0 else Decimal(1)) * (dec(t['amount']) - dec(t['nkd'])) for t in bond['trades'].values()), Decimal(0))
