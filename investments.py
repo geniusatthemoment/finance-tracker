@@ -698,30 +698,44 @@ def forecast(bond, market, asof, target):
     return BondMarketData(market).forecast(dec(bond["quantity"]), asof, target)
 
 
+class PortfolioLedger:
+    """The portfolio's transactions, payments and reporting identity."""
+
+    def __init__(self, state):
+        self._state = state
+
+    def fingerprint(self):
+        ledger = {'bonds': self._state['bonds'], 'cash': self._state['cash'], 'asof': self._state['asof']}
+        return hashlib.sha256(json.dumps(ledger, sort_keys=True, default=str).encode()).hexdigest()
+
+    def totals(self, through):
+        trades = [t for b in self._state['bonds'].values() for t in b['trades'].values() if day(t['settled']) <= through]
+        payouts = [p for p in self._state['cash'].values() if day(p['date']) <= through]
+        def signed_trade(t, field):
+            return (Decimal(-1) if dec(t['quantity']) > 0 else Decimal(1)) * dec(t[field])
+        return {
+            'net_clean_trades': str(sum((signed_trade(t, 'amount') - signed_trade(t, 'nkd') for t in trades), Decimal(0))),
+            'net_nkd_trades': str(sum((signed_trade(t, 'nkd') for t in trades), Decimal(0))),
+            'fees': str(sum((dec(t['fee']) for t in trades), Decimal(0))),
+            'coupons': str(sum((dec(p['amount']) for p in payouts if p['kind'] == 'coupon'), Decimal(0))),
+            'principal': str(sum((dec(p['amount']) for p in payouts if p['kind'] == 'principal'), Decimal(0))),
+        }
+
+
 def ledger_fingerprint(state):
-    ledger = {'bonds': state['bonds'], 'cash': state['cash'], 'asof': state['asof']}
-    return hashlib.sha256(json.dumps(ledger, sort_keys=True, default=str).encode()).hexdigest()
+    return PortfolioLedger(state).fingerprint()
 
 
 def ledger_totals(state, through):
-    trades = [t for b in state['bonds'].values() for t in b['trades'].values() if day(t['settled']) <= through]
-    payouts = [p for p in state['cash'].values() if day(p['date']) <= through]
-    def signed_trade(t, field):
-        return (Decimal(-1) if dec(t['quantity']) > 0 else Decimal(1)) * dec(t[field])
-    return {
-        'net_clean_trades': str(sum((signed_trade(t, 'amount') - signed_trade(t, 'nkd') for t in trades), Decimal(0))),
-        'net_nkd_trades': str(sum((signed_trade(t, 'nkd') for t in trades), Decimal(0))),
-        'fees': str(sum((dec(t['fee']) for t in trades), Decimal(0))),
-        'coupons': str(sum((dec(p['amount']) for p in payouts if p['kind'] == 'coupon'), Decimal(0))),
-        'principal': str(sum((dec(p['amount']) for p in payouts if p['kind'] == 'principal'), Decimal(0))),
-    }
+    return PortfolioLedger(state).totals(through)
 
 
 def reconstruct_month(state, markets, histories, month_start, today):
     """End-of-session estimates, never fabricated intraday observations."""
     last = min(today - timedelta(days=1), state['asof'], (month_start + timedelta(days=32)).replace(day=1) - timedelta(days=1))
     payments, unmatched = cash_by_bond(state, markets)
-    fingerprint = ledger_fingerprint(state)
+    ledger = PortfolioLedger(state)
+    fingerprint = ledger.fingerprint()
     rows = []
     on = month_start
     while on <= last:
@@ -775,7 +789,7 @@ def reconstruct_month(state, markets, histories, month_start, today):
                 'complete': not errors, 'errors': errors, 'value': str(price + nkd) if not errors else None,
                 'price': str(price) if not errors else None, 'nkd': str(nkd) if not errors else None,
                 'pending': [], 'quote_at': sorted({p['quote_day'] for p in positions.values()}),
-                'total': None, **ledger_totals(state, on)}
+                'total': None, **ledger.totals(on)}
         data['carried_quotes'] = any(p['quote_day'] != on.isoformat() for p in positions.values())
         rows.append(data)
         on += timedelta(days=1)
