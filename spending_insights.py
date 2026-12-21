@@ -153,6 +153,20 @@ def analysis_data(current, previous, dates, period, completed=False):
     return data, metrics
 
 
+def _is_verified_date(raw, following, dates):
+    month = re.match(r'\s+(' + '|'.join(MONTHS) + r')\b', following, re.I)
+    if month:
+        if not raw.isdigit():
+            raise ValueError('Unverified date')
+        month_number = MONTHS.index(month[1].casefold()) + 1
+        if (int(raw), month_number) not in dates:
+            raise ValueError('Unverified date')
+        return True
+    if not re.fullmatch(r'\d{1,2}\.\d{1,2}', raw):
+        return False
+    return tuple(map(int, raw.split('.'))) in dates
+
+
 def verify_numbers(text, metrics):
     """Validate complete numeric tokens, with separate money/percent/date units."""
     amounts, percentages, counts, dates = set(), set(), set(), set()
@@ -173,19 +187,18 @@ def verify_numbers(text, metrics):
         following = text[match.end():]
         is_money = re.match(r'\s*(?:₽|руб(?:\w*|\.)?|р\.)', following, re.I)
         is_percent = re.match(r'\s*(?:%|процент\w*)', following, re.I)
-        month = re.match(r'\s+(' + '|'.join(MONTHS) + r')\b', following, re.I)
-        if not is_money and not is_percent and month:
-            if not raw.isdigit() or (int(raw), MONTHS.index(month[1].casefold()) + 1) not in dates:
-                raise ValueError('Unverified date')
-            return ''
-        if not is_money and not is_percent and re.fullmatch(r'\d{1,2}\.\d{1,2}',raw):
-            if tuple(map(int,raw.split('.'))) in dates:
+        if is_money:
+            allowed = amounts
+        elif is_percent:
+            allowed = percentages
+        else:
+            if _is_verified_date(raw, following, dates):
                 return ''
+            allowed = amounts | counts
         try:
             value = Decimal(re.sub(r'[\s\u00a0\u202f]','',raw).replace(',','.'))
         except Exception:
             raise ValueError('Invalid numeric token') from None
-        allowed = amounts if is_money else percentages if is_percent else amounts | counts
         if value not in allowed:
             raise ValueError('Unverified number in prose')
         return ''
