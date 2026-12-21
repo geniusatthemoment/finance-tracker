@@ -519,7 +519,7 @@ def cash_by_bond(state, markets):
 
 
 def _bond_maturity_value(market):
-    return market["security"].get("MATDATE") or market["description"].get("MATDATE")
+    return BondMarketData(market).maturity_value()
 
 
 def _reconcile_redemption(complete, bond, market, payments):
@@ -641,49 +641,61 @@ def calendar_accrual(market, at):
     return value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) if value is not None else None
 
 
+class BondMarketData:
+    """Market data for one bond and the forecasts it supports."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def maturity_value(self):
+        return self._data["security"].get("MATDATE") or self._data["description"].get("MATDATE")
+
+    def forecast(self, qty, asof, target):
+        entries, unknown = [], []
+        unknown_payments = []
+        for kind, rows, datekey in (("coupon", self._data["coupons"], "coupondate"), ("principal", self._data["amortizations"], "amortdate")):
+            for row in rows:
+                if not row.get(datekey):
+                    continue
+                when = day(row[datekey])
+                if asof < when <= target:
+                    value = payment_value(row)
+                    if value is None:
+                        unknown_payments.append((when, kind))
+                    else:
+                        entries.append({"day": when, "kind": kind, "amount": value * qty})
+        coupons = sum((e["amount"] for e in entries if e["kind"] == "coupon"), Decimal(0))
+        principal = sum((e["amount"] for e in entries if e["kind"] == "principal"), Decimal(0))
+        maturity_value = self.maturity_value()
+        maturity = day(maturity_value) if maturity_value and maturity_value != "0000-00-00" else None
+        if unknown_payments:
+            first = min(p[0] for p in unknown_payments)
+            unknown.append(f"Размер {len(unknown_payments)} выплат не определён, первая {first:%d.%m.%Y}")
+        if qty and not self._data["coupons"]:
+            unknown.append("Нет календаря купонов")
+        if qty and (not maturity or not self._data["amortizations"]):
+            unknown.append("Нет полного графика возврата номинала")
+        elif qty and maturity and max(day(r["amortdate"]) for r in self._data["amortizations"] if r.get("amortdate")) < maturity:
+            unknown.append("График возврата номинала не покрывает погашение")
+        if qty and maturity and self._data["coupons"] and max(day(r["coupondate"]) for r in self._data["coupons"] if r.get("coupondate")) < min(target, maturity):
+            unknown.append("Календарь купонов не покрывает весь период")
+        if self._data["schedule_stale"]:
+            unknown.append("Календарь не обновлён: используется сохранённая версия")
+        if any(str(self._data["description"].get(k, "0")) == "1" for k in ("HASDEFAULT", "HASTECHNICALDEFAULT")):
+            unknown.append("MOEX отмечает дефолт/технический дефолт: выплаты под риском")
+        offer_values = [self._data["security"].get(k) for k in ("OFFERDATE", "BUYBACKDATE", "CALLOPTIONDATE", "PUTOPTIONDATE")]
+        offer_values += [r.get("offerdate") for r in self._data["offers"]]
+        if any(v and v != "0000-00-00" and asof < day(v) <= target for v in offer_values):
+            unknown.append("В периоде есть оферта/call/put: прогноз после неё условный")
+        end_accrual = Decimal(0) if maturity and target >= maturity else accrual(self._data["coupons"], target)
+        start_accrual = accrual(self._data["coupons"], asof)
+        earned = coupons + qty * (end_accrual - start_accrual) if start_accrual is not None and end_accrual is not None and not unknown else None
+        return {"entries": entries, "coupons": coupons, "principal": principal, "unknown": unknown,
+                "earned": earned, "maturity": maturity}
+
+
 def forecast(bond, market, asof, target):
-    qty = dec(bond["quantity"])
-    entries, unknown = [], []
-    unknown_payments = []
-    for kind, rows, datekey in (("coupon", market["coupons"], "coupondate"), ("principal", market["amortizations"], "amortdate")):
-        for row in rows:
-            if not row.get(datekey):
-                continue
-            when = day(row[datekey])
-            if asof < when <= target:
-                value = payment_value(row)
-                if value is None:
-                    unknown_payments.append((when, kind))
-                else:
-                    entries.append({"day": when, "kind": kind, "amount": value * qty})
-    coupons = sum((e["amount"] for e in entries if e["kind"] == "coupon"), Decimal(0))
-    principal = sum((e["amount"] for e in entries if e["kind"] == "principal"), Decimal(0))
-    maturity_value = _bond_maturity_value(market)
-    maturity = day(maturity_value) if maturity_value and maturity_value != "0000-00-00" else None
-    if unknown_payments:
-        first = min(p[0] for p in unknown_payments)
-        unknown.append(f"Размер {len(unknown_payments)} выплат не определён, первая {first:%d.%m.%Y}")
-    if qty and not market["coupons"]:
-        unknown.append("Нет календаря купонов")
-    if qty and (not maturity or not market["amortizations"]):
-        unknown.append("Нет полного графика возврата номинала")
-    elif qty and maturity and max(day(r["amortdate"]) for r in market["amortizations"] if r.get("amortdate")) < maturity:
-        unknown.append("График возврата номинала не покрывает погашение")
-    if qty and maturity and market["coupons"] and max(day(r["coupondate"]) for r in market["coupons"] if r.get("coupondate")) < min(target, maturity):
-        unknown.append("Календарь купонов не покрывает весь период")
-    if market["schedule_stale"]:
-        unknown.append("Календарь не обновлён: используется сохранённая версия")
-    if any(str(market["description"].get(k, "0")) == "1" for k in ("HASDEFAULT", "HASTECHNICALDEFAULT")):
-        unknown.append("MOEX отмечает дефолт/технический дефолт: выплаты под риском")
-    offer_values = [market["security"].get(k) for k in ("OFFERDATE", "BUYBACKDATE", "CALLOPTIONDATE", "PUTOPTIONDATE")]
-    offer_values += [r.get("offerdate") for r in market["offers"]]
-    if any(v and v != "0000-00-00" and asof < day(v) <= target for v in offer_values):
-        unknown.append("В периоде есть оферта/call/put: прогноз после неё условный")
-    end_accrual = Decimal(0) if maturity and target >= maturity else accrual(market["coupons"], target)
-    start_accrual = accrual(market["coupons"], asof)
-    earned = coupons + qty * (end_accrual - start_accrual) if start_accrual is not None and end_accrual is not None and not unknown else None
-    return {"entries": entries, "coupons": coupons, "principal": principal, "unknown": unknown,
-            "earned": earned, "maturity": maturity}
+    return BondMarketData(market).forecast(dec(bond["quantity"]), asof, target)
 
 
 def ledger_fingerprint(state):
