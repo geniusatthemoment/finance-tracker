@@ -2164,10 +2164,41 @@ def handle_message(message):
     ensure_user(chat_id)
     user = get_user(chat_id)
 
+    if handle_special_message(message, chat_id, user, text):
+        return
+    if handle_general_commands(chat_id, user, text):
+        return
+    if handle_category_place_commands(chat_id, user, text):
+        return
+    if handle_budget_command(chat_id, text):
+        return
+    if handle_income_commands(chat_id, user, text):
+        return
+    if handle_refund_command(chat_id, user, text):
+        return
+    if handle_planning_commands(chat_id, user, text):
+        return
+    if handle_settings_commands(chat_id, user, text):
+        return
+    if handle_report_commands(chat_id, user, text):
+        return
+    if handle_limit_recurring_commands(chat_id, text):
+        return
+    if handle_expense_commands(chat_id, user, text):
+        return
+
+    if text.startswith("/"):
+        send(chat_id, help_text())
+        return
+
+    handle_expense_message(chat_id, user, text)
+
+
+def handle_special_message(message, chat_id, user, text):
     report_parts = text.casefold().split()
     if report_parts and report_parts[0] == "/creatine_report":
         if message["chat"].get("type", "private") != "private" or chat_id != message["from"]["id"]:
-            return
+            return True
         try:
             if len(report_parts) > 2:
                 raise ValueError("Формат: /creatine_report или /creatine_report 11.2026")
@@ -2176,54 +2207,61 @@ def handle_message(message):
             send(chat_id, creatine_report_text(user, month))
         except ValueError as error:
             send(chat_id, str(error).replace("/report 10.2026", "/creatine_report 11.2026"))
-        return
+        return True
 
     if handle_creatine(message, user, text):
-        return
+        return True
 
     summary_parts = text.casefold().split()
     if summary_parts and summary_parts[0] in ("/summary", "/сводка", "сводка") and (
         summary_parts[0] != "сводка" or len(summary_parts) == 1
     ):
         if message["chat"].get("type", "private") != "private":
-            return
+            return True
         names = {"day": "day", "день": "day", "week": "week", "неделя": "week", "month": "month", "месяц": "month"}
         if len(summary_parts) > 2 or (len(summary_parts) == 2 and summary_parts[1] not in names):
             send(chat_id, "Напиши /summary или /summary day, /summary week, /summary month.")
-            return
+            return True
         periods = [names[summary_parts[1]]] if len(summary_parts) == 2 else ["day", "week", "month"]
         queue_expense_insights(user, user_today(user), periods)
-        return
+        return True
 
     if message.get("document"):
         if text == "/invest_import" or (text == "/import" and message["document"].get("file_name", "").lower().endswith(".xlsx")):
             if message["chat"].get("type", "private") != "private":
-                return
+                return True
             handle_investment_document(chat_id, message["document"])
         elif text == "/import":
             handle_import_document(chat_id, message["document"])
         else:
             send(chat_id, "CSV: подпись /import. Брокерский XLSX: подпись /invest_import.")
-        return
+        return True
 
     investment_text = investments.command_text(text)
     if investment_text:
         if message["chat"].get("type", "private") != "private":
-            return
+            return True
         handle_investment_command(chat_id, investment_text, user)
-        return
+        return True
+    return False
 
+
+def handle_general_commands(chat_id, user, text):
     if text in ("/start", "/help"):
         send(chat_id, "Готово. Я буду записывать твои траты.\n\n" + help_text())
-        return
+        return True
     if text == "/status":
         send(chat_id, budget_status_text(user, user_today(user)))
-        return
+        return True
+    return False
+
+
+def handle_category_place_commands(chat_id, user, text):
     if text == "/category" or text.startswith("/category "):
         pieces = text.split()
         if len(pieces) not in (2, 3):
             send(chat_id, "Напиши /category Еда или /category Еда 09.2026")
-            return
+            return True
         calendar_today = user_calendar_today(user)
         try:
             month = (
@@ -2232,14 +2270,14 @@ def handle_message(message):
             )
         except ValueError as error:
             send(chat_id, str(error))
-            return
+            return True
         send(chat_id, category_report_text(chat_id, pieces[1], month))
-        return
+        return True
     if text == "/place" or text.startswith("/place "):
         name = text[len("/place"):].strip()
         if not name:
             send(chat_id, "Напиши /place Пилад или /place Библио вендинг 09.2026")
-            return
+            return True
         calendar_today = user_calendar_today(user)
         month = calendar_today.replace(day=1)
         parts = name.rsplit(maxsplit=1)
@@ -2248,25 +2286,25 @@ def handle_message(message):
                 month = parse_report_month(parts[1], calendar_today)
             except ValueError as error:
                 send(chat_id, str(error))
-                return
+                return True
             name = parts[0]
         send(chat_id, place_report_text(chat_id, name, month))
-        return
+        return True
     if text == "/aliases":
         send(chat_id, place_aliases_text(chat_id))
-        return
+        return True
     if text == "/alias" or text.startswith("/alias "):
         parts = text[len("/alias"):].split("=", 1)
         if len(parts) != 2:
             send(chat_id, "Добавь псевдоним так: /alias мак = Вкусно-и-точка")
-            return
+            return True
         try:
             alias, canonical = set_place_alias(chat_id, parts[0], parts[1])
         except ValueError as error:
             send(chat_id, str(error))
-            return
+            return True
         send(chat_id, f"Псевдоним сохранён: {alias} → {canonical}. Старые траты тоже учитываются вместе.")
-        return
+        return True
     if text == "/alias_delete" or text.startswith("/alias_delete "):
         alias = text[len("/alias_delete"):].strip()
         if not alias:
@@ -2275,22 +2313,30 @@ def handle_message(message):
             send(chat_id, f"Псевдоним «{normalize_place(alias)}» удалён. Старые названия снова разделены в отчётах.")
         else:
             send(chat_id, f"Псевдоним «{normalize_place(alias)}» не найден.")
-        return
+        return True
+    return False
+
+
+def handle_budget_command(chat_id, text):
     if text.startswith("/budget"):
         pieces = text.split()
         if len(pieces) != 2 or not pieces[1].isdigit() or int(pieces[1]) <= 0:
             send(chat_id, "Напиши бюджет так: /budget 70000")
-            return
+            return True
         cents = int(pieces[1]) * 100
         with db() as connection:
             connection.execute("UPDATE users SET budget_cents = ? WHERE chat_id = ?", (cents, chat_id))
         send(chat_id, f"Месячный бюджет сохранен: {money(cents)}")
-        return
+        return True
+    return False
+
+
+def handle_income_commands(chat_id, user, text):
     if text.startswith("/salary"):
         pieces = text.split()
         if len(pieces) != 2 or not re.fullmatch(r"\d+(?:\.\d{1,2})?", pieces[1]):
             send(chat_id, "Напиши зарплату за месяц так: /salary 100000 (или /salary 0, чтобы убрать)")
-            return
+            return True
         cents = int(Decimal(pieces[1]) * 100)
         with db() as connection:
             already_had_salary = connection.execute(
@@ -2312,7 +2358,7 @@ def handle_message(message):
             chat_id,
             f"Зарплата за месяц сохранена: {money(cents)}" if cents else "Зарплата удалена.",
         )
-        return
+        return True
     if text.startswith("/income "):
         body = text[len("/income "):].strip()
         given_date = DATE_PREFIX_RE.match(body)
@@ -2322,48 +2368,52 @@ def handle_message(message):
                 received_on = parse_date(given_date.group(1), received_on, datetime.now(ZoneInfo(user["timezone"])).date())
             except ValueError as error:
                 send(chat_id, str(error))
-                return
+                return True
             body = given_date.group(2)
         parts = body.rsplit(maxsplit=1)
         if len(parts) != 2 or not parts[0].strip():
             send(chat_id, "Формат: /income подработка 5000 или /income 23.09 подработка 5000")
-            return
+            return True
         try:
             cents = parse_money(parts[1])
         except ValueError as error:
             send(chat_id, str(error))
-            return
+            return True
         with db() as connection:
             connection.execute(
                 "INSERT INTO income(chat_id, description, amount_cents, received_on) VALUES (?, ?, ?, ?)",
                 (chat_id, parts[0].strip()[:300], cents, received_on.isoformat()),
             )
         send(chat_id, f"Записал доход за {received_on:%d.%m}: {parts[0]} — {money(cents)}")
-        return
+        return True
     if text == "/incomes":
         send(chat_id, incomes_text(chat_id))
-        return
+        return True
     if text.startswith("/income_delete "):
         part = text.split(maxsplit=1)[1]
         if not part.isdigit():
             send(chat_id, "Формат: /income_delete ID")
-            return
+            return True
         with db() as connection:
             deleted = connection.execute(
                 "DELETE FROM income WHERE chat_id = ? AND id = ?", (chat_id, int(part))
             ).rowcount
         send(chat_id, "Доход удалён." if deleted else "Доход не найден.")
-        return
+        return True
+    return False
+
+
+def handle_refund_command(chat_id, user, text):
     if text.startswith("/refund "):
         parts = text[len("/refund "):].rsplit(maxsplit=1)
         if len(parts) != 2 or not parts[0].strip():
             send(chat_id, "Формат: /refund Еда 800")
-            return
+            return True
         try:
             cents = parse_money(parts[1])
         except ValueError as error:
             send(chat_id, str(error))
-            return
+            return True
         reference = parts[0].lstrip("#")
         comment = "Возврат"
         place = ""
@@ -2371,7 +2421,7 @@ def handle_message(message):
             details = expense_details(chat_id, int(reference))
             if not details or details["total"] <= 0:
                 send(chat_id, "Покупка не найдена. Открой /history и возьми номер покупки.")
-                return
+                return True
             with db() as connection:
                 previous_refunds = connection.execute(
                     """SELECT COALESCE(-SUM(amount_cents), 0) AS total FROM expenses
@@ -2380,7 +2430,7 @@ def handle_message(message):
                 ).fetchone()["total"]
             if previous_refunds + cents > details["total"]:
                 send(chat_id, "Возврат не может быть больше суммы покупки.")
-                return
+                return True
             category = details["category"]
             place = details["place"]
             comment = f"Возврат #{reference}"
@@ -2388,47 +2438,51 @@ def handle_message(message):
             category = normalize_category(parts[0])
         if len(category) > 60:
             send(chat_id, "Категория слишком длинная.")
-            return
+            return True
         today = user_today(user)
         save_expenses(chat_id, [(category, place, comment, -cents)], today)
         send(chat_id, f"Записал возврат за {today:%d.%m}: {category} −{money(cents)}")
-        return
+        return True
+    return False
+
+
+def handle_planning_commands(chat_id, user, text):
     if text.startswith("/goal"):
         parts = text.split()
         if len(parts) != 2:
             send(chat_id, "Формат: /goal 20000 (или /goal 0, чтобы убрать)")
-            return
+            return True
         try:
             cents = parse_money(parts[1], allow_zero=True)
         except ValueError as error:
             send(chat_id, str(error))
-            return
+            return True
         with db() as connection:
             connection.execute("UPDATE users SET savings_goal_cents = ? WHERE chat_id = ?", (cents, chat_id))
         send(chat_id, f"Цель накоплений: {money(cents)} в месяц.\n" + free_to_spend_text(get_user(chat_id), user_today(user)))
-        return
+        return True
     if text == "/free":
         send(chat_id, free_to_spend_text(user, user_today(user)))
-        return
+        return True
     if text.startswith("/plan_delete "):
         part = text.split(maxsplit=1)[1]
         if not part.isdigit():
             send(chat_id, "Формат: /plan_delete ID")
-            return
+            return True
         with db() as connection:
             deleted = connection.execute(
                 "DELETE FROM planned_expenses WHERE chat_id = ? AND id = ?", (chat_id, int(part))
             ).rowcount
         send(chat_id, "План удалён." if deleted else "План не найден.")
-        return
+        return True
     if text in ("/plans", "/plan"):
         send(chat_id, plans_text(chat_id, user_today(user)))
-        return
+        return True
     if text.startswith("/plan "):
         match = re.fullmatch(rf"/plan\s+({DATE_TEXT})\s+(.+)\s+(\d+(?:\.\d{{1,2}})?)", text)
         if not match:
             send(chat_id, "Формат: /plan 15.10 стоматолог 15000")
-            return
+            return True
         try:
             pieces = match.group(1).split(".")
             year = int(pieces[2]) if len(pieces) == 3 else user_today(user).year
@@ -2438,20 +2492,24 @@ def handle_message(message):
             cents = parse_money(match.group(3))
         except ValueError:
             send(chat_id, "Неверная дата или сумма.")
-            return
+            return True
         if planned_on < user_today(user):
             send(chat_id, "Планируемая дата уже прошла.")
-            return
+            return True
         with db() as connection:
             connection.execute(
                 "INSERT INTO planned_expenses(chat_id, description, amount_cents, planned_on) VALUES (?, ?, ?, ?)",
                 (chat_id, match.group(2).strip()[:300], cents, planned_on.isoformat()),
             )
         send(chat_id, f"Запланировал на {planned_on:%d.%m.%Y}: {match.group(2)} — {money(cents)}")
-        return
+        return True
+    return False
+
+
+def handle_settings_commands(chat_id, user, text):
     if text == "/settings":
         send(chat_id, f"Часовой пояс: {user['timezone']}\nДень заканчивается в {user['day_cutoff_hour']:02d}:00\nНапоминания: {user['reminder_hours']}\nБюджет: {user['morning_hour']:02d}:00; прибыль: {user['profit_hour']:02d}:00\nИзменить: /settings cutoff 4, /settings reminders 20 22 0, /settings morning 10, /settings profit 10, /settings timezone Asia/Tomsk")
-        return
+        return True
     if text.startswith("/settings "):
         parts = text.split()
         key = parts[1] if len(parts) > 1 else ""
@@ -2460,24 +2518,28 @@ def handle_message(message):
             with db() as connection:
                 connection.execute(f"UPDATE users SET {field} = ? WHERE chat_id = ?", (int(parts[2]), chat_id))
             send(chat_id, "Настройку сохранил.")
-            return
+            return True
         if key == "reminders" and len(parts) == 5 and len(set(parts[2:])) == 3 and all(p.isdigit() and 0 <= int(p) <= 23 for p in parts[2:]):
             with db() as connection:
                 connection.execute("UPDATE users SET reminder_hours = ? WHERE chat_id = ?", (",".join(parts[2:]), chat_id))
             send(chat_id, "Время трёх напоминаний сохранил.")
-            return
+            return True
         if key == "timezone" and len(parts) == 3:
             try:
                 ZoneInfo(parts[2])
             except (KeyError, ValueError):
                 send(chat_id, "Неизвестный часовой пояс. Пример: Asia/Tomsk")
-                return
+                return True
             with db() as connection:
                 connection.execute("UPDATE users SET timezone = ? WHERE chat_id = ?", (parts[2], chat_id))
             send(chat_id, "Часовой пояс сохранил.")
-            return
+            return True
         send(chat_id, "Смотри форматы команд в /settings.")
-        return
+        return True
+    return False
+
+
+def handle_report_commands(chat_id, user, text):
     if text.startswith("/report"):
         pieces = text.split()
         calendar_today = user_calendar_today(user)
@@ -2488,48 +2550,52 @@ def handle_message(message):
                 if calendar_today >= MONTHLY_REPORT_START else report_keyboard()
             )
             send(chat_id, report_text(user), keyboard)
-            return
+            return True
         if len(pieces) == 2:
             try:
                 month = parse_report_month(pieces[1], calendar_today)
             except ValueError as error:
                 send(chat_id, str(error))
-                return
+                return True
             send(chat_id, monthly_report_text(user, month), report_keyboard(month, calendar_month))
-            return
+            return True
         if len(pieces) != 3:
             send(chat_id, "Формат: /report 10.2026 или /report 01.09 15.09")
-            return
+            return True
         today = user_today(user)
         try:
             start = parse_date(pieces[1], today, calendar_today)
             end = parse_date(pieces[2], today, calendar_today)
         except ValueError as error:
             send(chat_id, str(error))
-            return
+            return True
         if start > end:
             send(chat_id, "Начальная дата должна быть раньше конечной.")
-            return
+            return True
         send(chat_id, period_report_text(chat_id, start, end), report_keyboard())
-        return
+        return True
     if text == "/compare":
         send(chat_id, comparison_text(chat_id, user_today(user)))
-        return
+        return True
     if text == "/compare_months":
         send(chat_id, month_comparison_text(chat_id, user_today(user)))
-        return
+        return True
     if text == "/week":
         today = user_today(user)
         monday = today - timedelta(days=today.weekday())
         send(chat_id, weekly_digest_text(chat_id, monday))
-        return
+        return True
     if text == "/history":
         history_text, keyboard = history_message(chat_id)
         send(chat_id, history_text, keyboard)
-        return
+        return True
+    return False
+
+
+def handle_limit_recurring_commands(chat_id, text):
     if text == "/limits":
         send(chat_id, category_limits_text(chat_id))
-        return
+        return True
     if text.startswith("/limit_delete "):
         category = normalize_category(text.split(maxsplit=1)[1])
         with db() as connection:
@@ -2538,46 +2604,46 @@ def handle_message(message):
                 (chat_id, category),
             )
         send(chat_id, "Лимит удалён." if cursor.rowcount else "Такого лимита нет.")
-        return
+        return True
     if text.startswith("/limit "):
         pieces = text.split()
         if len(pieces) != 3:
             send(chat_id, "Формат: /limit Еда 20000")
-            return
+            return True
         try:
             cents = int(Decimal(pieces[2]) * 100)
         except InvalidOperation:
             cents = 0
         if cents <= 0:
             send(chat_id, "Лимит должен быть больше нуля.")
-            return
+            return True
         set_category_limit(chat_id, pieces[1], cents)
         send(
             chat_id,
             f"Лимит «{normalize_category(pieces[1])}» установлен: {money(cents)} в месяц.",
         )
-        return
+        return True
     if text == "/recurring":
         recurring_text, keyboard = recurring_message(chat_id)
         send(chat_id, recurring_text, keyboard)
-        return
+        return True
     if text.startswith("/recurring add "):
         pieces = text.split(maxsplit=3)
         if len(pieces) != 4 or not pieces[2].isdigit():
             send(chat_id, "Формат: /recurring add 5 Интернет домашний 900")
-            return
+            return True
         day_of_month = int(pieces[2])
         if not 1 <= day_of_month <= 31:
             send(chat_id, "День месяца должен быть от 1 до 31.")
-            return
+            return True
         try:
             parsed = parse_expenses(pieces[3])
         except ValueError as error:
             send(chat_id, str(error))
-            return
+            return True
         if len(parsed) != 1:
             send(chat_id, "Добавляй по одному регулярному платежу.")
-            return
+            return True
         category, place, comment, cents = parsed[0]
         add_recurring(chat_id, day_of_month, category, comment, cents, place=place)
         send(
@@ -2585,32 +2651,36 @@ def handle_message(message):
             f"Добавил регулярный платёж {day_of_month}-го числа: "
             f"{category} — {money(cents)}.",
         )
-        return
+        return True
+    return False
+
+
+def handle_expense_commands(chat_id, user, text):
     if text in ("/favorites", "/favorite"):
         favorites_text, keyboard = favorites_message(chat_id)
         send(chat_id, favorites_text, keyboard)
-        return
+        return True
     if text.startswith("/favorite add "):
         try:
             parsed = parse_expenses(text[len("/favorite add ") :])
         except ValueError as error:
             send(chat_id, str(error))
-            return
+            return True
         if len(parsed) != 1:
             send(chat_id, "Добавляй по одной избранной трате.")
-            return
+            return True
         category, place, comment, cents = parsed[0]
         add_favorite(chat_id, category, comment, cents, place=place)
         send(chat_id, f"Добавил в избранное: {category} — {money(cents)}.")
-        return
+        return True
     if text.startswith("/search "):
         query = text.split(maxsplit=1)[1].strip()
         if not query:
             send(chat_id, "Формат: /search такси")
-            return
+            return True
         search_text, keyboard = search_message(chat_id, query)
         send(chat_id, search_text, keyboard)
-        return
+        return True
     if text == "/export":
         content = export_csv(chat_id)
         send_document(
@@ -2619,14 +2689,14 @@ def handle_message(message):
             content,
             "Все твои траты в CSV",
         )
-        return
+        return True
     if text == "/import":
         send(chat_id, "Пришли CSV из /export как документ с подписью /import. Один и тот же файл повторно не загрузится.")
-        return
+        return True
     if text == "/cancel":
         clear_pending_action(chat_id)
         send(chat_id, "Редактирование отменено.")
-        return
+        return True
     if text == "/undo":
         with db() as connection:
             last = connection.execute(
@@ -2641,15 +2711,15 @@ def handle_message(message):
             send(chat_id, f"Удалил: {deleted['category']} — {money(deleted['total'])}")
         else:
             send(chat_id, "Удалять нечего.")
-        return
+        return True
     if text == "/zero":
         mark_zero(chat_id, user_today(user))
         send(chat_id, "Отметил: сегодня без трат 👍")
-        return
-    if text.startswith("/"):
-        send(chat_id, help_text())
-        return
+        return True
+    return False
 
+
+def handle_expense_message(chat_id, user, text):
     today = user_today(user)
     calendar_today = datetime.now(ZoneInfo(user["timezone"])).date()
     pending = get_pending_action(chat_id)
