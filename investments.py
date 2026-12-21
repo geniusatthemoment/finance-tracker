@@ -136,6 +136,22 @@ def table(data, name):
 
 def parse_alfa(content):
     """Read only. Keep normalized financial rows, never the client's name."""
+    sheets = _read_alfa_sheets(content)
+    position_rows = sheets["Динамика позиций"]
+    period, account = _parse_alfa_metadata(position_rows)
+    bonds = _parse_alfa_positions(position_rows)
+    trades = _parse_alfa_completed_trades(sheets["Завершенные сделки"], bonds)
+    pending = _parse_alfa_pending_trades(sheets.get("Незавершенные сделки", []), bonds, period[1])
+    cash = _parse_alfa_cash(sheets["Движение ДС"])
+    warnings = _alfa_operation_warnings(sheets.get("Неторговые операции", []), bonds)
+    report = {"account": account, "start": period[0].isoformat(), "end": period[1].isoformat(),
+              "bonds": bonds, "trades": trades, "cash": cash, "warnings": warnings}
+    if pending:
+        report["pending_trades"] = pending
+    return report
+
+
+def _read_alfa_sheets(content):
     if len(content) > MAX_FILE:
         raise ValueError("XLSX слишком большой (максимум 10 МБ).")
     try:
@@ -156,7 +172,10 @@ def parse_alfa(content):
     required = {"Динамика позиций", "Завершенные сделки", "Движение ДС"}
     if not required.issubset(sheets):
         raise ValueError("Нужен брокерский XLSX Альфа-Инвестиций с динамикой позиций, сделками и движением ДС.")
-    rows = sheets["Динамика позиций"]
+    return sheets
+
+
+def _parse_alfa_metadata(rows):
     period = None
     account = None
     for row in rows[:12]:
@@ -170,6 +189,10 @@ def parse_alfa(content):
                 account = match[1]
     if not period or not account or period[0] > period[1]:
         raise ValueError("В XLSX не найден корректный период или номер счёта.")
+    return period, account
+
+
+def _parse_alfa_positions(rows):
     header = next((i for i, r in enumerate(rows) if "Инструмент" in [clean(v) for v in r]), None)
     if header is None:
         raise ValueError("Не найдена таблица позиций.")
@@ -197,20 +220,25 @@ def parse_alfa(content):
         }
         if dec(bonds[isin]["opening"]) < 0 or dec(bonds[isin]["quantity"]) < 0:
             raise ValueError("Короткие позиции по облигациям пока не поддерживаются.")
+    return bonds
+
+
+def _alfa_trade_columns(rows):
     trade_labels = {
         "id": "№ сделки", "date": "Дата заключен", "settled": "Дата расчетов",
         "isin": "ISIN", "qty": "Количество актива", "amount": "Сумма сделки",
         "nkd": "В т.ч. НКД", "fee": "Комиссия банка", "currency": "Валюта расчетов",
         "comment": "Коммент.", "name": "Актив",
     }
-    def trade_columns(rows):
-        header = next((r for r in rows if any(clean(v) == "№ сделки" for v in r)), ())
-        return {key: next((i for i, v in enumerate(header) if clean(v).startswith(label)), None)
-                for key, label in trade_labels.items()}
+    header = next((r for r in rows if any(clean(v) == "№ сделки" for v in r)), ())
+    return {key: next((i for i, v in enumerate(header) if clean(v).startswith(label)), None)
+            for key, label in trade_labels.items()}
 
+
+def _parse_alfa_completed_trades(trade_rows, bonds):
+    """Parse trades and include bonds absent from the position table."""
     trades = []
-    trade_rows = sheets["Завершенные сделки"]
-    columns = trade_columns(trade_rows)
+    columns = _alfa_trade_columns(trade_rows)
     if any(columns[k] is None for k in ("id", "date", "settled", "isin", "qty", "amount", "nkd", "fee", "currency")):
         raise ValueError("Неизвестный формат колонок сделок.")
     for row in trade_rows:
@@ -236,9 +264,12 @@ def parse_alfa(content):
         })
     if not bonds:
         raise ValueError("В отчёте не найдено облигаций.")
+    return trades
+
+
+def _parse_alfa_pending_trades(pending_rows, bonds, period_end):
     pending = []
-    pending_rows = sheets.get("Незавершенные сделки", [])
-    columns = trade_columns(pending_rows)
+    columns = _alfa_trade_columns(pending_rows)
     if all(columns[key] is not None for key in ("isin", "qty", "settled")):
         for row in pending_rows:
             isin = clean(row[columns["isin"]])
@@ -246,11 +277,14 @@ def parse_alfa(content):
             if isin not in bonds or "репо" in comment.casefold():
                 continue
             settled = day(row[columns["settled"]])
-            if settled > period[1]:
+            if settled > period_end:
                 pending.append({"isin": isin, "settled": settled.isoformat(),
                                 "quantity": str(dec(row[columns["qty"]]))})
+    return pending
+
+
+def _parse_alfa_cash(cash_rows):
     cash = []
-    cash_rows = sheets["Движение ДС"]
     h = next((r for r in cash_rows if "Наименование операции" in [clean(v) for v in r]), None)
     if h is None:
         raise ValueError("Не найдена таблица движения денег.")
@@ -280,9 +314,13 @@ def parse_alfa(content):
         occurrences[key] += 1
         cash.append({"id": key + f"|{occurrences[key]}", "date": cash_day.isoformat(),
                      "kind": kind, "regnumber": regcode, "comment": comment, "amount": str(amount)})
+    return cash
+
+
+def _alfa_operation_warnings(rows, bonds):
     warnings = []
     # Do not silently invent acquisition costs for non-trading transfers/corporate actions.
-    for row in sheets.get("Неторговые операции", [])[15:]:
+    for row in rows[15:]:
         # Redemption cancellation is reconciled against cash and MOEX in results.
         if 'аннулирование выпуска' in ' '.join(clean(v) for v in row).casefold():
             continue
@@ -290,11 +328,7 @@ def parse_alfa(content):
                for isin, bond in bonds.items()):
             warnings.append("Есть неторговые операции с облигациями: себестоимость требует проверки.")
             break
-    report = {"account": account, "start": period[0].isoformat(), "end": period[1].isoformat(),
-              "bonds": bonds, "trades": trades, "cash": cash, "warnings": warnings}
-    if pending:
-        report["pending_trades"] = pending
-    return report
+    return warnings
 
 
 def import_report(connection, chat_id, content):
