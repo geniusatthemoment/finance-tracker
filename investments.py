@@ -29,7 +29,6 @@ BOND_DESCRIPTION_CACHE_TTL_SECONDS = 86400
 BOND_PAYMENT_SCHEDULE_CACHE_TTL_SECONDS = 3600
 BOND_HISTORY_PAGE_SIZE = 100
 BOND_HISTORY_OFFSET_LIMIT = 10000
-ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}\d$")
 COMMANDS = {"/portfolio", "/portfolio_day", "/daily_income", "/profit", "/pnl", "/forecast", "/maturity", "/bond", "/payments", "/invest", "/invest_import"}
 HELP = (
     "Твои облигации\n\n"
@@ -53,6 +52,17 @@ MENU = {"inline_keyboard": [
      {"text": "Ближайшие выплаты", "callback_data": "investcmd:payments"}],
     [{"text": "До какой даты?", "callback_data": "investcmd:forecast"}],
 ]}
+
+
+class ISIN(str):
+    """Validated bond identifier compatible with stored strings and URL parameters."""
+
+    _pattern = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}\d$")
+
+    def __new__(cls, value):
+        if not cls._pattern.fullmatch(value):
+            raise ValueError("Некорректный ISIN")
+        return super().__new__(cls, value)
 
 
 def command_text(text):
@@ -211,9 +221,10 @@ def _parse_alfa_positions(rows):
             in_bonds = instrument == "Облигации"
         if not in_bonds or not isinstance(row[qty_cols[0]], (int, float)):
             continue
-        isin = clean(rows[i + 1][name_col]) if i + 1 < len(rows) else ""
-        if not ISIN_RE.fullmatch(isin):
-            raise ValueError("У облигации не найден ISIN.")
+        try:
+            isin = ISIN(clean(rows[i + 1][name_col]) if i + 1 < len(rows) else "")
+        except ValueError as error:
+            raise ValueError("У облигации не найден ISIN.") from error
         bonds[isin] = {
             "name": clean(row[name_col]), "opening": str(dec(row[qty_cols[0]])),
             "quantity": str(dec(row[qty_cols[1]])), "reported_value": str(dec(row[val_cols[1]])),
@@ -246,9 +257,13 @@ def _parse_alfa_completed_trades(trade_rows, bonds):
         comment = clean(row[columns["comment"]]) if columns["comment"] is not None else ""
         if "репо" in comment.lower():
             continue
+        try:
+            isin = ISIN(isin)
+        except ValueError:
+            continue
         if isin not in bonds:
             name = clean(row[columns['name']]) if columns['name'] is not None else ''
-            if not ISIN_RE.fullmatch(isin) or not re.search(r'\bБО\b|облигац|\bОФЗ\b', name, re.IGNORECASE):
+            if not re.search(r'\bБО\b|облигац|\bОФЗ\b', name, re.IGNORECASE):
                 continue
             bonds[isin] = {'name': name, 'opening': '0', 'quantity': '0', 'reported_value': '0', 'trade_only': True}
         if clean(row[columns["currency"]]) not in ("RUB", "SUR"):
@@ -278,7 +293,7 @@ def _parse_alfa_pending_trades(pending_rows, bonds, period_end):
                 continue
             settled = day(row[columns["settled"]])
             if settled > period_end:
-                pending.append({"isin": isin, "settled": settled.isoformat(),
+                pending.append({"isin": ISIN(isin), "settled": settled.isoformat(),
                                 "quantity": str(dec(row[columns["qty"]]))})
     return pending
 
@@ -447,8 +462,7 @@ class Market:
             return {}, None, True
 
     def security(self, isin):
-        if not ISIN_RE.fullmatch(isin):
-            raise ValueError("Некорректный ISIN")
+        isin = ISIN(isin)
         quoted = urllib.parse.quote(isin, safe="")
         data, fetched, stale = self.cached("quote:" + isin,
             f"/engines/stock/markets/bonds/securities/{quoted}.json?iss.meta=off", QUOTE_CACHE_TTL_SECONDS)
@@ -476,7 +490,11 @@ class Market:
                 "offers": table(schedule, "offers"), "description": desc}
 
     def history(self, isin, start, end):
-        if not ISIN_RE.fullmatch(isin) or start > end:
+        try:
+            isin = ISIN(isin)
+        except ValueError as error:
+            raise ValueError('Некорректный запрос истории MOEX') from error
+        if start > end:
             raise ValueError('Некорректный запрос истории MOEX')
         rows = []
         for offset in range(0, BOND_HISTORY_OFFSET_LIMIT, BOND_HISTORY_PAGE_SIZE):
