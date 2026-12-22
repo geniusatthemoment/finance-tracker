@@ -2228,11 +2228,12 @@ def handle_special_message(message, chat_id, user, text):
     ):
         if message["chat"].get("type", "private") != "private":
             return True
-        names = {"day": "day", "день": "day", "week": "week", "неделя": "week", "month": "month", "месяц": "month"}
+        names = spending_insights.PERIOD_NAMES
         if len(summary_parts) > 2 or (len(summary_parts) == 2 and summary_parts[1] not in names):
-            send(chat_id, "Напиши /summary или /summary day, /summary week, /summary month.")
+            commands = ", ".join(f"/summary {period}" for period in spending_insights.PERIOD_RULES)
+            send(chat_id, f"Напиши /summary или {commands}.")
             return True
-        periods = [names[summary_parts[1]]] if len(summary_parts) == 2 else ["day", "week", "month"]
+        periods = [names[summary_parts[1]]] if len(summary_parts) == 2 else list(spending_insights.PERIOD_RULES)
         queue_expense_insights(user, user_today(user), periods)
         return True
 
@@ -3385,12 +3386,10 @@ def schedule_expense_insights(user, local_now):
     if local_now.hour != 10 or local_now.minute >= 5:
         return
     today = local_now.date()
-    periods = ["day"]
-    if today.weekday() == 0:
-        periods.append("week")
-    if today.day == 1:
-        periods.append("month")
-    periods = [period for period in periods if not was_sent(user["chat_id"], today, "expense_ai_" + period)]
+    periods = [
+        period for period, rule in spending_insights.PERIOD_RULES.items()
+        if rule["is_due"](today) and not was_sent(user["chat_id"], today, "expense_ai_" + period)
+    ]
     if periods:
         queue_expense_insights(user, today, periods, completed=True)
 

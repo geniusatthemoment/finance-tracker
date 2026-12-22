@@ -13,7 +13,13 @@ from decimal import Decimal, ROUND_HALF_UP
 
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 ENDPOINT = "https://api.river.ai/v1/chat/completions"
-LABELS = {"day": "День", "week": "Неделя", "month": "Месяц"}
+PERIOD_RULES = {
+    "day": {"label": "День", "is_due": lambda today: True},
+    "week": {"label": "Неделя", "is_due": lambda today: today.weekday() == 0},
+    "month": {"label": "Месяц", "is_due": lambda today: today.day == 1},
+}
+LABELS = {period: rule["label"] for period, rule in PERIOD_RULES.items()}
+PERIOD_NAMES = {name: period for period, label in LABELS.items() for name in (period, label.casefold())}
 PROMPT_VERSION = "free-analysis-v2"
 REFERENCE_RE = re.compile(r"\{\{(m\d+)\}\}")
 NUMBER_WORD_RE = re.compile(
