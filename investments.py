@@ -454,11 +454,16 @@ def fetch_json(path):
 
 
 class Market:
-    """Shared public cache, never shared user portfolios. Failures retain labelled cache."""
-    def __init__(self, db_factory, fetch=fetch_json, *, securities=None):
+    """Public market cache and calculations for one explicitly supplied portfolio."""
+    def __init__(self, db_factory, fetch=fetch_json, *, securities=None, portfolio_state=None):
         self.db_factory = db_factory
         self.fetch = fetch
         self._securities = {} if securities is None else dict(securities)
+        self._portfolio_state = portfolio_state
+
+    @classmethod
+    def for_portfolio(cls, state):
+        return cls(None, portfolio_state=state)
 
     def cached(self, key, path, ttl):
         with self.db_factory() as conn:
@@ -587,6 +592,29 @@ class Market:
         earned = coupons + qty * (end_accrual - start_accrual) if start_accrual is not None and end_accrual is not None and not unknown else None
         return {"entries": entries, "coupons": coupons, "principal": principal, "unknown": unknown,
                 "earned": earned, "maturity": maturity}
+
+    def ledger_fingerprint(self):
+        state = self._portfolio_state
+        if state is None:
+            raise ValueError("Не загружено состояние портфеля")
+        ledger = {'bonds': state['bonds'], 'cash': state['cash'], 'asof': state['asof']}
+        return hashlib.sha256(json.dumps(ledger, sort_keys=True, default=str).encode()).hexdigest()
+
+    def ledger_totals(self, through):
+        state = self._portfolio_state
+        if state is None:
+            raise ValueError("Не загружено состояние портфеля")
+        trades = [t for b in state['bonds'].values() for t in b['trades'].values() if day(t['settled']) <= through]
+        payouts = [p for p in state['cash'].values() if day(p['date']) <= through]
+        def signed_trade(t, field):
+            return (Decimal(-1) if dec(t['quantity']) > 0 else Decimal(1)) * dec(t[field])
+        return {
+            'net_clean_trades': str(sum((signed_trade(t, 'amount') - signed_trade(t, 'nkd') for t in trades), Decimal(0))),
+            'net_nkd_trades': str(sum((signed_trade(t, 'nkd') for t in trades), Decimal(0))),
+            'fees': str(sum((dec(t['fee']) for t in trades), Decimal(0))),
+            'coupons': str(sum((dec(p['amount']) for p in payouts if p['kind'] == PaymentKind.COUPON), Decimal(0))),
+            'principal': str(sum((dec(p['amount']) for p in payouts if p['kind'] == PaymentKind.PRINCIPAL), Decimal(0))),
+        }
 
 def cash_by_bond(state, markets):
     by_reg = {str(m["security"].get("REGNUMBER") or m["description"].get("REGNUMBER") or "").upper(): isin
@@ -730,45 +758,20 @@ def forecast(bond, market, asof, target):
     snapshot = Market(None, securities={None: market})
     return snapshot.forecast(None, dec(bond["quantity"]), asof, target)
 
-
-class PortfolioLedger:
-    """The portfolio's transactions, payments and reporting identity."""
-
-    def __init__(self, state):
-        self._state = state
-
-    def fingerprint(self):
-        ledger = {'bonds': self._state['bonds'], 'cash': self._state['cash'], 'asof': self._state['asof']}
-        return hashlib.sha256(json.dumps(ledger, sort_keys=True, default=str).encode()).hexdigest()
-
-    def totals(self, through):
-        trades = [t for b in self._state['bonds'].values() for t in b['trades'].values() if day(t['settled']) <= through]
-        payouts = [p for p in self._state['cash'].values() if day(p['date']) <= through]
-        def signed_trade(t, field):
-            return (Decimal(-1) if dec(t['quantity']) > 0 else Decimal(1)) * dec(t[field])
-        return {
-            'net_clean_trades': str(sum((signed_trade(t, 'amount') - signed_trade(t, 'nkd') for t in trades), Decimal(0))),
-            'net_nkd_trades': str(sum((signed_trade(t, 'nkd') for t in trades), Decimal(0))),
-            'fees': str(sum((dec(t['fee']) for t in trades), Decimal(0))),
-            'coupons': str(sum((dec(p['amount']) for p in payouts if p['kind'] == PaymentKind.COUPON), Decimal(0))),
-            'principal': str(sum((dec(p['amount']) for p in payouts if p['kind'] == PaymentKind.PRINCIPAL), Decimal(0))),
-        }
-
-
 def ledger_fingerprint(state):
-    return PortfolioLedger(state).fingerprint()
+    return Market.for_portfolio(state).ledger_fingerprint()
 
 
 def ledger_totals(state, through):
-    return PortfolioLedger(state).totals(through)
+    return Market.for_portfolio(state).ledger_totals(through)
 
 
 def reconstruct_month(state, markets, histories, month_start, today):
     """End-of-session estimates, never fabricated intraday observations."""
     last = min(today - timedelta(days=1), state['asof'], (month_start + timedelta(days=32)).replace(day=1) - timedelta(days=1))
     payments, unmatched = cash_by_bond(state, markets)
-    ledger = PortfolioLedger(state)
-    fingerprint = ledger.fingerprint()
+    market = Market.for_portfolio(state)
+    fingerprint = market.ledger_fingerprint()
     rows = []
     on = month_start
     while on <= last:
@@ -822,7 +825,7 @@ def reconstruct_month(state, markets, histories, month_start, today):
                 'complete': not errors, 'errors': errors, 'value': str(price + nkd) if not errors else None,
                 'price': str(price) if not errors else None, 'nkd': str(nkd) if not errors else None,
                 'pending': [], 'quote_at': sorted({p['quote_day'] for p in positions.values()}),
-                'total': None, **ledger.totals(on)}
+                'total': None, **market.ledger_totals(on)}
         data['carried_quotes'] = any(p['quote_day'] != on.isoformat() for p in positions.values())
         rows.append(data)
         on += timedelta(days=1)
@@ -981,7 +984,7 @@ def coupon_income_per_day(state, markets, observed_at):
 
 def hourly_income(connection, chat_id, state, markets, observed_at):
     hour = observed_at[:13]
-    fingerprint = ledger_fingerprint(state)
+    fingerprint = Market.for_portfolio(state).ledger_fingerprint()
     cached = connection.execute('SELECT hour,ledger,data FROM investment_income_hourly WHERE chat_id=?', (chat_id,)).fetchone()
     if cached and cached[0] == hour and cached[1] == fingerprint:
         return json.loads(cached[2])

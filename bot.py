@@ -3170,10 +3170,11 @@ def investment_income_worker(chat_id, observed_at):
         with db() as connection:
             state = investments.portfolio(connection, chat_id)
         if state:
-            markets = investments.Market(db).all(list(state['bonds']))
+            market = investments.Market(db, portfolio_state=state)
+            markets = market.all(list(state['bonds']))
             with db() as connection:
                 latest = investments.portfolio(connection, chat_id)
-                if latest and investments.ledger_fingerprint(latest) == investments.ledger_fingerprint(state):
+                if latest and investments.Market.for_portfolio(latest).ledger_fingerprint() == market.ledger_fingerprint():
                     data = investments.hourly_income(connection, chat_id, state, markets, observed_at)
                     print('Hourly coupon income updated:', data['complete'], flush=True)
     except Exception as error:
@@ -3193,7 +3194,7 @@ def schedule_investment_income(user, local_now):
         if not state:
             return
         cached = connection.execute('SELECT hour,ledger FROM investment_income_hourly WHERE chat_id=?', (chat_id,)).fetchone()
-        if cached and cached[0] == timestamp[:13] and cached[1] == investments.ledger_fingerprint(state):
+        if cached and cached[0] == timestamp[:13] and cached[1] == investments.Market.for_portfolio(state).ledger_fingerprint():
             return
     with INVESTMENT_LOCK:
         if chat_id in INVESTMENT_INCOME_PENDING:
@@ -3213,7 +3214,7 @@ def portfolio_history_worker(chat_id, month_start, today, request_key=None):
             state = investments.portfolio(connection, chat_id)
         if not state:
             return
-        market = investments.Market(db)
+        market = investments.Market(db, portfolio_state=state)
         markets = market.all(list(state['bonds']))
         end = min(today - timedelta(days=1), state['asof'])
         def fetch(isin):
@@ -3226,7 +3227,7 @@ def portfolio_history_worker(chat_id, month_start, today, request_key=None):
         rows = investments.reconstruct_month(state, markets, histories, month_start, today)
         with db() as connection:
             latest = investments.portfolio(connection, chat_id)
-            if not latest or investments.ledger_fingerprint(latest) != investments.ledger_fingerprint(state):
+            if not latest or investments.Market.for_portfolio(latest).ledger_fingerprint() != market.ledger_fingerprint():
                 raise ValueError('Во время расчёта обновился отчёт. Запусти восстановление повторно.')
             for row in rows:
                 connection.execute('''INSERT INTO investment_daily_history VALUES (?,?,?)
