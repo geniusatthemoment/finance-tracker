@@ -838,6 +838,25 @@ def parse_expense_message(text, today, latest_date=None):
     return result
 
 
+def _expense_fields(category, place, comment, cents):
+    return normalize_category(category), normalize_place(place), comment, cents
+
+
+def _expense_row(chat_id, fields, spent_on, created_at, batch_id=None):
+    return (chat_id, *fields, spent_on.isoformat(), created_at, batch_id)
+
+
+def _insert_expense_rows(connection, rows):
+    connection.executemany(
+        """
+        INSERT INTO expenses(
+            chat_id, category, place, comment, amount_cents, spent_on, created_at, batch_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        rows,
+    )
+
+
 def save_expenses(chat_id, items, spent_on):
     now = datetime.utcnow().isoformat()
     values = []
@@ -847,19 +866,10 @@ def save_expenses(chat_id, items, spent_on):
             place = ""
         else:
             category, place, comment, cents = item
-        values.append((
-            chat_id, normalize_category(category), normalize_place(place),
-            comment, cents, spent_on.isoformat(), now,
-        ))
+        fields = _expense_fields(category, place, comment, cents)
+        values.append(_expense_row(chat_id, fields, spent_on, now))
     with db() as connection:
-        connection.executemany(
-            """
-            INSERT INTO expenses(
-                chat_id, category, place, comment, amount_cents, spent_on, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            values,
-        )
+        _insert_expense_rows(connection, values)
         connection.execute(
             """
             INSERT INTO day_status(chat_id, day, acknowledged, midnight_pending)
@@ -881,27 +891,10 @@ def save_monthly_expense(
     for day_number in range(1, days_in_month + 1):
         cents = daily_cents + (1 if day_number <= remainder else 0)
         spent_on = date(month_date.year, month_date.month, day_number)
-        rows.append(
-            (
-                chat_id,
-                normalize_category(category),
-                normalize_place(place),
-                comment,
-                cents,
-                spent_on.isoformat(),
-                now,
-                batch_id,
-            )
-        )
+        fields = _expense_fields(category, place, comment, cents)
+        rows.append(_expense_row(chat_id, fields, spent_on, now, batch_id))
     with db() as connection:
-        connection.executemany(
-            """
-            INSERT INTO expenses(
-                chat_id, category, place, comment, amount_cents, spent_on, created_at, batch_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            rows,
-        )
+        _insert_expense_rows(connection, rows)
         if acknowledge:
             connection.execute(
                 """
@@ -1566,7 +1559,7 @@ def add_recurring(chat_id, day_of_month, category, comment, amount_cents, place=
                 chat_id, category, place, comment, amount_cents, day_of_month
             ) VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (chat_id, normalize_category(category), normalize_place(place), comment, amount_cents, day_of_month),
+            (chat_id, *_expense_fields(category, place, comment, amount_cents), day_of_month),
         )
         return cursor.lastrowid
 
@@ -1646,7 +1639,7 @@ def add_favorite(chat_id, category, comment, amount_cents, place=""):
         cursor = connection.execute(
             "INSERT INTO favorites(chat_id, category, place, comment, amount_cents) "
             "VALUES (?, ?, ?, ?, ?)",
-            (chat_id, normalize_category(category), normalize_place(place), comment, amount_cents),
+            (chat_id, *_expense_fields(category, place, comment, amount_cents)),
         )
         return cursor.lastrowid
 
@@ -1776,13 +1769,14 @@ def import_csv_bytes(chat_id, content):
                 raise ValueError("В CSV слишком много строк (максимум 20 000).")
             try:
                 spent_on = date.fromisoformat(record["date"])
-                category = normalize_category(record["category"])
-                place = normalize_place(record.get("place") or "")
-                comment = (record["comment"] or "").strip()
                 amount = Decimal(record["amount_rub"])
                 if not amount.is_finite() or amount.as_tuple().exponent < -2:
                     raise ValueError
                 cents = int(amount * 100)
+                fields = _expense_fields(
+                    record["category"], record.get("place") or "", (record["comment"] or "").strip(), cents
+                )
+                category, place, comment, cents = fields
             except (ValueError, TypeError, InvalidOperation, OverflowError) as error:
                 raise ValueError(f"Ошибка в строке {len(rows) + 2} CSV.") from error
             if not category or len(category) > 60 or len(place) > 60 or len(comment) > 300 or cents == 0:
@@ -1790,14 +1784,11 @@ def import_csv_bytes(chat_id, content):
             imported_batch = record.get("monthly_batch")
             if imported_batch:
                 imported_batch = f"import:{digest[:12]}:{imported_batch}"
-            rows.append((chat_id, category, place, comment, cents, spent_on.isoformat(), now, imported_batch))
+            rows.append(_expense_row(chat_id, fields, spent_on, now, imported_batch))
     except UnicodeDecodeError as error:
         raise ValueError("CSV должен быть в UTF-8.") from error
     with db() as connection:
-        connection.executemany(
-            """INSERT INTO expenses(chat_id, category, place, comment, amount_cents, spent_on, created_at, batch_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", rows,
-        )
+        _insert_expense_rows(connection, rows)
         connection.execute(
             "INSERT INTO imported_files(chat_id, sha256) VALUES (?, ?)", (chat_id, digest)
         )
