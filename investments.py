@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 
@@ -1017,20 +1018,27 @@ def daily_income_text(data, argument=''):
     return '\n'.join(lines)
 
 
-def pnl_text(state, markets, cash, unmatched):
+class PortfolioReportData(NamedTuple):
+    state: dict
+    markets: dict
+    cash: dict
+    unmatched: list
+
+
+def pnl_text(data):
     """Same cash-flow PNL as /profit, with a compact and explicit coverage scope."""
     calculated, missing = [], []
-    for isin, bond in state["bonds"].items():
-        result = results(bond, markets[isin], cash[isin])
+    for isin, bond in data.state["bonds"].items():
+        result = results(bond, data.markets[isin], data.cash[isin])
         if result["total"] is None:
             missing.append(bond["name"])
         else:
             calculated.append(result)
-    complete = not missing and not unmatched
+    complete = not missing and not data.unmatched
     total = sum((r["total"] for r in calculated), Decimal(0)) if calculated else None
     lines = [f"Твой результат: {rub(total) if complete else 'пока не могу посчитать всё'}"]
     if not complete:
-        lines.append(f"По {len(calculated)} из {len(state['bonds'])} облигаций: {rub(total)}")
+        lines.append(f"По {len(calculated)} из {len(data.state['bonds'])} облигаций: {rub(total)}")
     if calculated:
         coupons = sum((r["coupons"] for r in calculated), Decimal(0))
         realized = sum((r["realized"] for r in calculated), Decimal(0)) if all(r["realized"] is not None for r in calculated) else None
@@ -1046,37 +1054,37 @@ def pnl_text(state, markets, cash, unmatched):
         lines.append('Итог = изменение цены + купоны + накопленные проценты − комиссии.')
     if missing:
         lines.append("Не хватает истории или цены: " + ", ".join(missing))
-    if unmatched:
-        lines.append(f"Не сопоставлено выплат: {len(unmatched)}. Полный PNL недоступен.")
-    quote_dates = sorted({m["quote_at"] for isin, m in markets.items() if m["quote_at"] and dec(state["bonds"][isin]["quantity"]) > 0})
+    if data.unmatched:
+        lines.append(f"Не сопоставлено выплат: {len(data.unmatched)}. Полный PNL недоступен.")
+    quote_dates = sorted({m["quote_at"] for isin, m in data.markets.items() if m["quote_at"] and dec(data.state["bonds"][isin]["quantity"]) > 0})
     if quote_dates:
         lines.append("Котировки: " + (quote_dates[0] if len(quote_dates) == 1 else f"{quote_dates[0]} — {quote_dates[-1]}"))
-    if any(m["stale"] for m in markets.values()):
+    if any(m["stale"] for m in data.markets.values()):
         lines.append("MOEX не обновился: часть данных сохранённая.")
-    lines.append(f"Сделки и купоны по отчёту на {state['asof']:%d.%m.%Y}. Без налогов.")
+    lines.append(f"Сделки и купоны по отчёту на {data.state['asof']:%d.%m.%Y}. Без налогов.")
     lines.append("Накопленные проценты учтены. Цена продажи может отличаться.")
     return "\n".join(lines)
 
 
-def simple_report(state, markets, cash, unmatched, command, target, today):
+def simple_report(data, command, target, today):
     """One main answer, with per-bond detail kept behind a button."""
     if command == "/portfolio":
-        values = [results(b, markets[i], cash[i])["value"] for i, b in state["bonds"].items()]
+        values = [results(b, data.markets[i], data.cash[i])["value"] for i, b in data.state["bonds"].items()]
         total = sum(values, Decimal(0)) if all(v is not None for v in values) else None
         lines = [f"Твои облигации сейчас: {rub(total)}", ""]
-        lines.extend(f"• {b['name']} — {dec(b['quantity']):g} шт., {rub(v)}" for b, v in zip(state["bonds"].values(), values))
-        keyboard = {"inline_keyboard": [[{"text": b["name"], "callback_data": "investbond:" + i}] for i, b in state["bonds"].items()]}
+        lines.extend(f"• {b['name']} — {dec(b['quantity']):g} шт., {rub(v)}" for b, v in zip(data.state["bonds"].values(), values))
+        keyboard = {"inline_keyboard": [[{"text": b["name"], "callback_data": "investbond:" + i}] for i, b in data.state["bonds"].items()]}
     else:
         forecasts, gains, entries, issues = [], [], [], []
-        for isin, bond in state["bonds"].items():
+        for isin, bond in data.state["bonds"].items():
             if dec(bond["quantity"]) == 0:
                 continue
-            m = markets[isin]
+            m = data.markets[isin]
             maturity = _bond_maturity_value(m)
             end = day(maturity) if command == "/maturity" and maturity and maturity != "0000-00-00" else target
-            f = forecast(bond, m, state["asof"], end)
+            f = forecast(bond, m, data.state["asof"], end)
             forecasts.append(f)
-            r = results(bond, m, cash[isin])
+            r = results(bond, m, data.cash[isin])
             gains.append(r["net_trades"] + r["coupons"] + r["principal"] + f["coupons"] + f["principal"] if r["complete"] and not f["unknown"] and f["maturity"] else None)
             if f["unknown"]:
                 issues.append(bond["name"])
@@ -1095,7 +1103,7 @@ def simple_report(state, markets, cash, unmatched, command, target, today):
                      f"Купонный доход за этот период: {rub(earned)}",
                      "Будущую цену облигаций не угадываем."]
         else:
-            complete = all(v is not None for v in gains) and not unmatched
+            complete = all(v is not None for v in gains) and not data.unmatched
             known = [v for v in gains if v is not None]
             total = sum(known, Decimal(0)) if known else None
             lines = [f"До погашения заработаешь: {rub(total) if complete else 'полная сумма пока неизвестна'}", "",
@@ -1106,13 +1114,13 @@ def simple_report(state, markets, cash, unmatched, command, target, today):
         if issues:
             lines.append("\nНе все будущие выплаты известны или есть оферта: " + ", ".join(issues))
         if command in ("/forecast", "/maturity"):
-            lines.append(f"Считаем выплаты после отчёта от {state['asof']:%d.%m.%Y}; прошедшие даты ещё не подтверждены отчётом.")
+            lines.append(f"Считаем выплаты после отчёта от {data.state['asof']:%d.%m.%Y}; прошедшие даты ещё не подтверждены отчётом.")
         keyboard = {"inline_keyboard": [[{"text": "Подробнее по каждой облигации", "callback_data": f"investdetail:{command[1:]}:{target.isoformat()}"}]]} if command != "/payments" else MENU
-    if any(m["stale"] or m["schedule_stale"] for m in markets.values()):
+    if any(m["stale"] or m["schedule_stale"] for m in data.markets.values()):
         lines.append("MOEX не обновился: показываю сохранённые данные.")
-    if unmatched:
+    if data.unmatched:
         lines.append("Не все прошлые выплаты сопоставлены с облигациями. Подробнее: /profit.")
-    lines.append(f"Отчёт на {state['asof']:%d.%m.%Y}. Без налогов; выплаты по графику не гарантированы.")
+    lines.append(f"Отчёт на {data.state['asof']:%d.%m.%Y}. Без налогов; выплаты по графику не гарантированы.")
     return "\n".join(lines), keyboard
 
 
@@ -1141,10 +1149,11 @@ def report_text(connection, chat_id, command, argument, today, market, detailed=
     if command == '/daily_income':
         return daily_income_text(hourly_income(connection, chat_id, state, markets, timestamp), argument), MENU
     cash, unmatched = cash_by_bond(state, markets)
+    data = PortfolioReportData(state, markets, cash, unmatched)
     if command == "/pnl" or (command == "/profit" and not detailed):
-        return pnl_text(state, markets, cash, unmatched), {"inline_keyboard": [[{"text": "Подробнее по каждой облигации", "callback_data": "investdetail:profit:"}]]}
+        return pnl_text(data), {"inline_keyboard": [[{"text": "Подробнее по каждой облигации", "callback_data": "investdetail:profit:"}]]}
     if not detailed and command in ("/portfolio", "/forecast", "/maturity", "/payments"):
-        return simple_report(state, markets, cash, unmatched, command, target, today)
+        return simple_report(data, command, target, today)
     lines = [f"Облигации · отчёт по {state['asof']:%d.%m.%Y}"]
     if state["asof"] < today:
         lines.append("Сделки и поступления после этой даты не подтверждены. Обнови XLSX после новых операций.")
