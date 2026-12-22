@@ -19,6 +19,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from enum import Enum
 from zoneinfo import ZoneInfo
 
 
@@ -63,6 +64,22 @@ class ISIN(str):
         if not cls._pattern.fullmatch(value):
             raise ValueError("Некорректный ISIN")
         return super().__new__(cls, value)
+
+
+class PaymentKind(str, Enum):
+    """The two supported kinds of bond cash payments."""
+
+    COUPON = "coupon"
+    PRINCIPAL = "principal"
+
+    @classmethod
+    def from_comment(cls, comment):
+        low = comment.lower()
+        if "купон" in low:
+            return cls.COUPON
+        if any(part in low for part in ("амортизац", "погашение облигац", "погашение номинал")):
+            return cls.PRINCIPAL
+        return None
 
 
 def command_text(text):
@@ -313,8 +330,7 @@ def _parse_alfa_cash(cash_rows):
     occurrences = Counter()
     for row in cash_rows:
         comment = clean(row[comment_col])
-        low = comment.lower()
-        kind = "coupon" if "купон" in low else "principal" if ("амортизац" in low or "погашение облигац" in low or "погашение номинал" in low) else None
+        kind = PaymentKind.from_comment(comment)
         if not kind:
             continue
         timestamps = [v for v in row[:operation_col] if isinstance(v, datetime) or re.search(r"\d{2}:\d{2}", clean(v))]
@@ -325,7 +341,7 @@ def _parse_alfa_cash(cash_rows):
             raise ValueError("Отрицательная/нулевая выплата: нужна ручная проверка отчёта.")
         reg = re.search(r"\b(?:4B|4-|[1-4]\d)[A-Z0-9-]+", comment, re.IGNORECASE)
         regcode = reg[0].upper() if reg else ""
-        key = f"{clean(timestamp)}|{kind}|{regcode or comment}|{amount}"
+        key = f"{clean(timestamp)}|{kind.value}|{regcode or comment}|{amount}"
         occurrences[key] += 1
         cash.append({"id": key + f"|{occurrences[key]}", "date": cash_day.isoformat(),
                      "kind": kind, "regnumber": regcode, "comment": comment, "amount": str(amount)})
@@ -551,7 +567,7 @@ def _reconcile_redemption(complete, bond, market, payments):
         return complete
     maturity_day = day(maturity)
     final = [r for r in market['amortizations'] if r.get('amortdate') and day(r['amortdate']) == maturity_day]
-    paid = sum((dec(p['amount']) for p in payments if p['kind'] == 'principal' and day(p['date']) >= maturity_day), Decimal(0))
+    paid = sum((dec(p['amount']) for p in payments if p['kind'] == PaymentKind.PRINCIPAL and day(p['date']) >= maturity_day), Decimal(0))
     face = sum((payment_value(r) or Decimal(0) for r in final), Decimal(0))
     return bool(face > 0 and paid == bond['expected_quantity'] * face)
 
@@ -596,8 +612,8 @@ def results(bond, market, payments):
             if remaining:
                 complete = False
             realized += amount - fee - cost
-    coupons = sum((dec(c["amount"]) for c in payments if c["kind"] == "coupon"), Decimal(0))
-    principal = sum((dec(c["amount"]) for c in payments if c["kind"] == "principal"), Decimal(0))
+    coupons = sum((dec(c["amount"]) for c in payments if c["kind"] == PaymentKind.COUPON), Decimal(0))
+    principal = sum((dec(c["amount"]) for c in payments if c["kind"] == PaymentKind.PRINCIPAL), Decimal(0))
     # Fully redeemed positions disappear from Alfa's ending positions. Verify the
     # missing units against the exchange's final redemption, not a guessed sale.
     complete = _reconcile_redemption(complete, bond, market, payments)
@@ -671,7 +687,7 @@ class BondMarketData:
     def forecast(self, qty, asof, target):
         entries, unknown = [], []
         unknown_payments = []
-        for kind, rows, datekey in (("coupon", self._data["coupons"], "coupondate"), ("principal", self._data["amortizations"], "amortdate")):
+        for kind, rows, datekey in ((PaymentKind.COUPON, self._data["coupons"], "coupondate"), (PaymentKind.PRINCIPAL, self._data["amortizations"], "amortdate")):
             for row in rows:
                 if not row.get(datekey):
                     continue
@@ -682,8 +698,8 @@ class BondMarketData:
                         unknown_payments.append((when, kind))
                     else:
                         entries.append({"day": when, "kind": kind, "amount": value * qty})
-        coupons = sum((e["amount"] for e in entries if e["kind"] == "coupon"), Decimal(0))
-        principal = sum((e["amount"] for e in entries if e["kind"] == "principal"), Decimal(0))
+        coupons = sum((e["amount"] for e in entries if e["kind"] == PaymentKind.COUPON), Decimal(0))
+        principal = sum((e["amount"] for e in entries if e["kind"] == PaymentKind.PRINCIPAL), Decimal(0))
         maturity_value = self.maturity_value()
         maturity = day(maturity_value) if maturity_value and maturity_value != "0000-00-00" else None
         if unknown_payments:
@@ -735,8 +751,8 @@ class PortfolioLedger:
             'net_clean_trades': str(sum((signed_trade(t, 'amount') - signed_trade(t, 'nkd') for t in trades), Decimal(0))),
             'net_nkd_trades': str(sum((signed_trade(t, 'nkd') for t in trades), Decimal(0))),
             'fees': str(sum((dec(t['fee']) for t in trades), Decimal(0))),
-            'coupons': str(sum((dec(p['amount']) for p in payouts if p['kind'] == 'coupon'), Decimal(0))),
-            'principal': str(sum((dec(p['amount']) for p in payouts if p['kind'] == 'principal'), Decimal(0))),
+            'coupons': str(sum((dec(p['amount']) for p in payouts if p['kind'] == PaymentKind.COUPON), Decimal(0))),
+            'principal': str(sum((dec(p['amount']) for p in payouts if p['kind'] == PaymentKind.PRINCIPAL), Decimal(0))),
         }
 
 
@@ -1069,7 +1085,7 @@ def simple_report(state, markets, cash, unmatched, command, target, today):
         principal = sum((f["principal"] for f in forecasts), Decimal(0))
         if command == "/payments":
             lines = ["Ближайшие выплаты (90 дней)", ""]
-            lines.extend(f"• {when:%d.%m}: {rub(value)} — {name}{' (возврат вложенных денег)' if kind == 'principal' else ''}" for when, name, kind, value in sorted(entries))
+            lines.extend(f"• {when:%d.%m}: {rub(value)} — {name}{' (возврат вложенных денег)' if kind == PaymentKind.PRINCIPAL else ''}" for when, name, kind, value in sorted(entries))
             if not entries:
                 lines.append("Известных выплат пока нет.")
         elif command == "/forecast":
@@ -1173,7 +1189,7 @@ def report_text(connection, chat_id, command, argument, today, market, detailed=
             if command in ("/payments", "/bond"):
                 for e in f["entries"]:
                     if e["day"] > today or command == "/bond":
-                        calendar_entries.append((e["day"], f"• {e['day']:%d.%m.%Y} · {bond['name']} · {'купон' if e['kind']=='coupon' else 'возврат номинала'}: {rub(e['amount'])}"))
+                        calendar_entries.append((e["day"], f"• {e['day']:%d.%m.%Y} · {bond['name']} · {'купон' if e['kind'] == PaymentKind.COUPON else 'возврат номинала'}: {rub(e['amount'])}"))
             warnings.extend(f"{bond['name']}: {w}" for w in f["unknown"])
     if command in ("/portfolio", "/profit"):
         key = "value" if command == "/portfolio" else "total"
@@ -1182,7 +1198,7 @@ def report_text(connection, chat_id, command, argument, today, market, detailed=
         label = "Всего" if all(r[key] is not None for r in summary) and not unmatched else "По выпускам с полными данными (не весь портфель)"
         lines.append(f"\n{label}: {rub(known)}")
         if command == "/profit":
-            lines.append(f"Всего получено купонов в отчётах: {rub(sum((dec(c['amount']) for c in state['cash'].values() if c['kind'] == 'coupon'), Decimal(0)))}")
+            lines.append(f"Всего получено купонов в отчётах: {rub(sum((dec(c['amount']) for c in state['cash'].values() if c['kind'] == PaymentKind.COUPON), Decimal(0)))}")
     if calendar_entries:
         lines.append("\nКалендарь выплат:")
         lines.extend(text for _, text in sorted(calendar_entries))
