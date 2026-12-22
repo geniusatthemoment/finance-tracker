@@ -19,6 +19,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import investments
@@ -762,6 +763,20 @@ def get_user(chat_id):
         ).fetchone()
 
 
+class Expense(NamedTuple):
+    category: str
+    place: str
+    comment: str
+    cents: int
+
+    @classmethod
+    def from_row(cls, row):
+        return cls(row["category"], row["place"], row["comment"], row["amount_cents"])
+
+    def normalized(self):
+        return Expense(normalize_category(self.category), normalize_place(self.place), self.comment, self.cents)
+
+
 def parse_expenses(text):
     """Parse `category [place [comment]] amount` with comma-separated items."""
     parts = [part.strip() for part in text.split(",") if part.strip()]
@@ -790,7 +805,7 @@ def parse_expenses(text):
         cents = int(amount * 100)
         if cents <= 0:
             raise ValueError("Сумма должна быть больше нуля")
-        parsed.append((category, place, comment, cents))
+        parsed.append(Expense(category, place, comment, cents))
     return parsed
 
 
@@ -833,13 +848,8 @@ def parse_expense_message(text, today, latest_date=None):
                 part = suffix.group(1).strip()
                 spent_on = parse_date(suffix.group(2), today, latest_date)
         parsed = parse_expenses(part)
-        category, place, comment, cents = parsed[0]
-        result.append((category, place, comment, cents, spent_on, monthly))
+        result.append((*parsed[0], spent_on, monthly))
     return result
-
-
-def _expense_fields(category, place, comment, cents):
-    return normalize_category(category), normalize_place(place), comment, cents
 
 
 def _expense_row(chat_id, fields, spent_on, created_at, batch_id=None):
@@ -866,8 +876,8 @@ def save_expenses(chat_id, items, spent_on):
             place = ""
         else:
             category, place, comment, cents = item
-        fields = _expense_fields(category, place, comment, cents)
-        values.append(_expense_row(chat_id, fields, spent_on, now))
+        expense = Expense(category, place, comment, cents).normalized()
+        values.append(_expense_row(chat_id, expense, spent_on, now))
     with db() as connection:
         _insert_expense_rows(connection, values)
         connection.execute(
@@ -891,8 +901,8 @@ def save_monthly_expense(
     for day_number in range(1, days_in_month + 1):
         cents = daily_cents + (1 if day_number <= remainder else 0)
         spent_on = date(month_date.year, month_date.month, day_number)
-        fields = _expense_fields(category, place, comment, cents)
-        rows.append(_expense_row(chat_id, fields, spent_on, now, batch_id))
+        expense = Expense(category, place, comment, cents).normalized()
+        rows.append(_expense_row(chat_id, expense, spent_on, now, batch_id))
     with db() as connection:
         _insert_expense_rows(connection, rows)
         if acknowledge:
@@ -1273,7 +1283,7 @@ def replace_expense(chat_id, expense_id, item, today):
             place=place,
         )
     else:
-        save_expenses(chat_id, [(category, place, comment, cents)], spent_on)
+        save_expenses(chat_id, [Expense(category, place, comment, cents)], spent_on)
     return category, place, comment, cents, spent_on, monthly
 
 
@@ -1551,7 +1561,9 @@ def category_limit_warning(chat_id, category, spent_on):
     return None
 
 
-def add_recurring(chat_id, day_of_month, category, comment, amount_cents, place=""):
+def add_recurring(chat_id, day_of_month, category, comment=None, amount_cents=None, place=""):
+    expense = category if isinstance(category, Expense) else Expense(category, place, comment, amount_cents)
+    expense = expense.normalized()
     with db() as connection:
         cursor = connection.execute(
             """
@@ -1559,7 +1571,7 @@ def add_recurring(chat_id, day_of_month, category, comment, amount_cents, place=
                 chat_id, category, place, comment, amount_cents, day_of_month
             ) VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (chat_id, *_expense_fields(category, place, comment, amount_cents), day_of_month),
+            (chat_id, *expense, day_of_month),
         )
         return cursor.lastrowid
 
@@ -1618,7 +1630,7 @@ def process_recurring(user, today):
         spent_on = date(today.year, today.month, due_day)
         save_expenses(
             user["chat_id"],
-            [(row["category"], row["place"], row["comment"], row["amount_cents"])],
+            [Expense.from_row(row)],
             spent_on,
         )
         with db() as connection:
@@ -1634,12 +1646,14 @@ def process_recurring(user, today):
         )
 
 
-def add_favorite(chat_id, category, comment, amount_cents, place=""):
+def add_favorite(chat_id, category, comment=None, amount_cents=None, place=""):
+    expense = category if isinstance(category, Expense) else Expense(category, place, comment, amount_cents)
+    expense = expense.normalized()
     with db() as connection:
         cursor = connection.execute(
             "INSERT INTO favorites(chat_id, category, place, comment, amount_cents) "
             "VALUES (?, ?, ?, ?, ?)",
-            (chat_id, *_expense_fields(category, place, comment, amount_cents)),
+            (chat_id, *expense),
         )
         return cursor.lastrowid
 
@@ -1773,9 +1787,9 @@ def import_csv_bytes(chat_id, content):
                 if not amount.is_finite() or amount.as_tuple().exponent < -2:
                     raise ValueError
                 cents = int(amount * 100)
-                fields = _expense_fields(
+                fields = Expense(
                     record["category"], record.get("place") or "", (record["comment"] or "").strip(), cents
-                )
+                ).normalized()
                 category, place, comment, cents = fields
             except (ValueError, TypeError, InvalidOperation, OverflowError) as error:
                 raise ValueError(f"Ошибка в строке {len(rows) + 2} CSV.") from error
@@ -2655,12 +2669,12 @@ def handle_limit_recurring_commands(chat_id, text):
         if len(parsed) != 1:
             send(chat_id, "Добавляй по одному регулярному платежу.")
             return True
-        category, place, comment, cents = parsed[0]
-        add_recurring(chat_id, day_of_month, category, comment, cents, place=place)
+        expense = parsed[0]
+        add_recurring(chat_id, day_of_month, expense)
         send(
             chat_id,
             f"Добавил регулярный платёж {day_of_month}-го числа: "
-            f"{category} — {money(cents)}.",
+            f"{expense.category} — {money(expense.cents)}.",
         )
         return True
     return False
@@ -2680,9 +2694,9 @@ def handle_expense_commands(chat_id, user, text):
         if len(parsed) != 1:
             send(chat_id, "Добавляй по одной избранной трате.")
             return True
-        category, place, comment, cents = parsed[0]
-        add_favorite(chat_id, category, comment, cents, place=place)
-        send(chat_id, f"Добавил в избранное: {category} — {money(cents)}.")
+        expense = parsed[0]
+        add_favorite(chat_id, expense)
+        send(chat_id, f"Добавил в избранное: {expense.category} — {money(expense.cents)}.")
         return True
     if text.startswith("/search "):
         query = text.split(maxsplit=1)[1].strip()
@@ -2775,7 +2789,7 @@ def handle_expense_message(chat_id, user, text):
         if monthly:
             monthly_items.append((category, place, comment, cents, spent_on))
         else:
-            by_date.setdefault(spent_on, []).append((category, place, comment, cents))
+            by_date.setdefault(spent_on, []).append(Expense(category, place, comment, cents))
     response = []
     for spent_on in sorted(by_date):
         dated_items = by_date[spent_on]
@@ -3035,7 +3049,7 @@ def handle_callback(callback):
         today = user_today(user)
         save_expenses(
             chat_id,
-            [(favorite["category"], favorite["place"], favorite["comment"], favorite["amount_cents"])],
+            [Expense.from_row(favorite)],
             today,
         )
         api("answerCallbackQuery", callback_query_id=callback["id"], text="Записал")
