@@ -54,6 +54,25 @@ RECENT_EXPENSES_LIMIT = 10
 EXPENSE_SEARCH_LIMIT = 20
 API_URL = "https://api.telegram.org/bot{}/{}"
 
+REMINDER_RULES = {
+    "reminder20": {
+        "hour": 20,
+        "reset_acknowledgement": True,
+        "text": "Запиши сегодняшние траты. Например: еда 500, транспорт 250",
+    },
+    "reminder22": {
+        "hour": 22,
+        "reset_acknowledgement": False,
+        "text": "Напоминаю про траты 👀 Скинь всё одним сообщением через запятую.",
+    },
+    "reminder00": {
+        "hour": 0,
+        "reset_acknowledgement": False,
+        "text": "Последний догон за вчера: укажи дату, например «23.09 еда 500», или нажми «Вчера без трат».",
+    },
+}
+DEFAULT_REMINDER_HOURS = [rule["hour"] for rule in REMINDER_RULES.values()]
+
 EXPENSE_RE = re.compile(
     r"^(\S+)(?:\s+(.+?))?\s+(\d+(?:\.\d{1,2})?)\s*(?:₽|р|руб(?:\.|лей|ля)?)?$",
     re.IGNORECASE,
@@ -240,7 +259,7 @@ def init_db():
         for name, declaration in (
             ("savings_goal_cents", "INTEGER NOT NULL DEFAULT 0"),
             ("day_cutoff_hour", "INTEGER NOT NULL DEFAULT 4"),
-            ("reminder_hours", "TEXT NOT NULL DEFAULT '20,22,0'"),
+            ("reminder_hours", f"TEXT NOT NULL DEFAULT '{','.join(map(str, DEFAULT_REMINDER_HOURS))}'"),
             ("morning_hour", f"INTEGER NOT NULL DEFAULT {MORNING_HOUR}"),
             ("profit_hour", "INTEGER NOT NULL DEFAULT 10"),
         ):
@@ -3062,11 +3081,12 @@ def is_acknowledged(chat_id, day):
 
 
 def reminder(chat_id, day, message_type, text, midnight=False):
-    if message_type != "reminder20" and is_acknowledged(chat_id, day):
+    reset_acknowledgement = REMINDER_RULES.get(message_type, {}).get("reset_acknowledgement", False)
+    if not reset_acknowledgement and is_acknowledged(chat_id, day):
         return
     if was_sent(chat_id, day, message_type):
         return
-    if message_type == "reminder20":
+    if reset_acknowledgement:
         with db() as connection:
             connection.execute(
                 """
@@ -3422,19 +3442,14 @@ def run_schedule():
                     mark_sent(user["chat_id"], week_end, "weekly_digest")
         if minute < 5:
             reminder_hours = [int(value) for value in user["reminder_hours"].split(",")]
-            reminder_types = ["reminder20", "reminder22", "reminder00"]
-            default_texts = [
-                "Запиши сегодняшние траты. Например: еда 500, транспорт 250",
-                "Напоминаю про траты 👀 Скинь всё одним сообщением через запятую.",
-                "Последний догон за вчера: укажи дату, например «23.09 еда 500», или нажми «Вчера без трат».",
-            ]
-            for index, reminder_hour in enumerate(reminder_hours):
+            use_default_text = reminder_hours == DEFAULT_REMINDER_HOURS and user["day_cutoff_hour"] == 4
+            for reminder_hour, (message_type, rule) in zip(reminder_hours, REMINDER_RULES.items()):
                 if hour == reminder_hour:
                     day = expense_today
                     after_midnight = day != today
                     label = "вчерашние" if after_midnight else "сегодняшние"
-                    message = default_texts[index] if reminder_hours == [20, 22, 0] and user["day_cutoff_hour"] == 4 else f"Запиши {label} траты. Например: еда 500, транспорт 250"
-                    reminder(user["chat_id"], day, reminder_types[index], message, midnight=after_midnight)
+                    message = rule["text"] if use_default_text else f"Запиши {label} траты. Например: еда 500, транспорт 250"
+                    reminder(user["chat_id"], day, message_type, message, midnight=after_midnight)
 
 
 def dispatch_portfolio_preview():
