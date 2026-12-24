@@ -1,5 +1,3 @@
-"""Regression tests for Issue #8: conditional complexity in investments.results."""
-
 import unittest
 from datetime import date
 from decimal import Decimal
